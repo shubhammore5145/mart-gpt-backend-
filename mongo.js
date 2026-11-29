@@ -1,4 +1,5 @@
 const { MongoClient } = require('mongodb');
+const dns = require('dns');
 const path = require('path');
 
 require('dotenv').config({ path: path.join(__dirname, '.env') });
@@ -8,6 +9,13 @@ require('dotenv').config();
 
 const DEFAULT_DB_NAME = process.env.MONGODB_DB_NAME || 'martgpt';
 const MONGODB_URI = process.env.MONGODB_URI || '';
+const PUBLIC_DNS_SERVERS = ['8.8.8.8', '1.1.1.1', '8.8.4.4'];
+const MONGO_CLIENT_OPTIONS = {
+  maxPoolSize: 20,
+  minPoolSize: 1,
+  serverSelectionTimeoutMS: 10000,
+  socketTimeoutMS: 45000
+};
 
 let indexesInitialized = false;
 let lastMongoError = null;
@@ -18,6 +26,181 @@ let mongoReady = false;
  */
 function getMongoUri() {
   return process.env.MONGODB_URI || MONGODB_URI;
+}
+
+function isSrvDnsError(err) {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return (
+    /querySrv|queryTxt/i.test(msg) ||
+    ['ECONNREFUSED', 'EREFUSED', 'ENOTFOUND', 'ETIMEOUT', 'ESERVFAIL', 'EAI_AGAIN'].includes(code)
+  );
+}
+
+function stripTrailingDot(host) {
+  return String(host || '').trim().replace(/\.$/, '');
+}
+
+function normalizeTxtRecord(raw) {
+  const parts = String(raw || '').match(/"([^"]*)"/g);
+  if (parts && parts.length > 0) {
+    return parts.map((p) => p.slice(1, -1)).join('');
+  }
+  return String(raw || '').replace(/^"|"$/g, '').trim();
+}
+
+async function resolveSrvAndTxtViaPublicDns(srvHost) {
+  const resolver = new dns.promises.Resolver({ timeout: 2000, tries: 1 });
+  resolver.setServers(PUBLIC_DNS_SERVERS);
+  const [srvRecords, txtChunks] = await Promise.all([
+    resolver.resolveSrv(`_mongodb._tcp.${srvHost}`),
+    resolver.resolveTxt(srvHost).catch(() => [])
+  ]);
+  const txtString = (txtChunks || [])
+    .map((entry) => (Array.isArray(entry) ? entry.join('') : String(entry)))
+    .filter(Boolean)
+    .join('&');
+  return {
+    srvRecords: (srvRecords || []).map((r) => ({
+      name: stripTrailingDot(r.name),
+      port: Number(r.port) || 27017
+    })),
+    txtString
+  };
+}
+
+async function queryDohJson(domain, type) {
+  const endpoints = [
+    `https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=${type}`,
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(domain)}&type=${type}`
+  ];
+  try {
+    return await Promise.any(
+      endpoints.map(async (endpoint) => {
+        const res = await fetch(endpoint, {
+          headers: { accept: 'application/dns-json' },
+          signal: AbortSignal.timeout(3000)
+        });
+        if (!res.ok) throw new Error(`DoH HTTP ${res.status}`);
+        const data = await res.json();
+        if (!Array.isArray(data?.Answer) || data.Answer.length === 0) {
+          throw new Error('Empty DoH answer');
+        }
+        return data.Answer;
+      })
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function resolveSrvAndTxtViaDoh(srvHost) {
+  const [srvAnswers, txtAnswers] = await Promise.all([
+    queryDohJson(`_mongodb._tcp.${srvHost}`, 'SRV'),
+    queryDohJson(srvHost, 'TXT')
+  ]);
+  const srvRecords = srvAnswers
+    .map((ans) => {
+      const tokens = String(ans.data || '').trim().split(/\s+/);
+      if (tokens.length < 4) return null;
+      return {
+        name: stripTrailingDot(tokens[3]),
+        port: Number(tokens[2]) || 27017
+      };
+    })
+    .filter((r) => r && r.name);
+  const txtString = txtAnswers
+    .map((ans) => normalizeTxtRecord(ans.data))
+    .filter(Boolean)
+    .join('&');
+  return { srvRecords, txtString };
+}
+
+/**
+ * Converts a mongodb+srv:// URI to a standard seedlist mongodb:// URI when
+ * local/ISP DNS fails SRV lookups (e.g. querySrv ECONNREFUSED on Windows/Jio).
+ */
+function buildDirectMongoUri(srvUri, srvRecords, txtString = '') {
+  if (!String(srvUri || '').startsWith('mongodb+srv://') || !Array.isArray(srvRecords) || srvRecords.length === 0) {
+    return null;
+  }
+  const parsed = new URL(srvUri);
+  const parentDomain = parsed.hostname.split('.').slice(1).join('.');
+  const hosts = srvRecords
+    .map((r) => ({ name: stripTrailingDot(r.name), port: Number(r.port) || 27017 }))
+    .filter((r) => r.name && (!parentDomain || r.name.endsWith(`.${parentDomain}`)))
+    .map((r) => `${r.name}:${r.port}`);
+  if (hosts.length === 0) return null;
+
+  const mergedParams = new URLSearchParams(txtString || '');
+  if (!mergedParams.has('tls') && !mergedParams.has('ssl')) {
+    mergedParams.set('tls', 'true');
+  }
+  for (const [k, v] of parsed.searchParams.entries()) {
+    mergedParams.set(k, v);
+  }
+  const auth = parsed.username
+    ? (parsed.password ? `${parsed.username}:${parsed.password}@` : `${parsed.username}@`)
+    : '';
+  const dbPath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '/';
+  const query = mergedParams.toString();
+  return `mongodb://${auth}${hosts.join(',')}${dbPath}${query ? `?${query}` : ''}`;
+}
+
+async function resolveFallbackMongoUri(uri) {
+  if (process.env.MONGODB_DIRECT_URI) {
+    return process.env.MONGODB_DIRECT_URI;
+  }
+  if (!String(uri || '').startsWith('mongodb+srv://')) {
+    return null;
+  }
+
+  // Refresh Node c-ares DNS servers in case startup network/ISP DNS refused SRV queries
+  try {
+    dns.setServers(PUBLIC_DNS_SERVERS);
+  } catch {}
+
+  const srvHost = new URL(uri).hostname;
+  try {
+    const viaDns = await resolveSrvAndTxtViaPublicDns(srvHost);
+    const direct = buildDirectMongoUri(uri, viaDns.srvRecords, viaDns.txtString);
+    if (direct) return direct;
+  } catch {}
+
+  try {
+    const viaDoh = await resolveSrvAndTxtViaDoh(srvHost);
+    const direct = buildDirectMongoUri(uri, viaDoh.srvRecords, viaDoh.txtString);
+    if (direct) return direct;
+  } catch {}
+
+  return null;
+}
+
+async function connectSingleUri(targetUri) {
+  const client = new MongoClient(targetUri, MONGO_CLIENT_OPTIONS);
+  try {
+    await client.connect();
+    return client;
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw err;
+  }
+}
+
+async function connectMongoWithDnsFallback(uri) {
+  try {
+    return await connectSingleUri(uri);
+  } catch (err) {
+    if (!isSrvDnsError(err)) {
+      throw err;
+    }
+    console.warn(`⚠️ Primary MongoDB DNS/SRV lookup failed (${err.message}); retrying via public DNS fallback...`);
+    const fallbackUri = await resolveFallbackMongoUri(uri);
+    if (fallbackUri) {
+      return await connectSingleUri(fallbackUri);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -34,15 +217,7 @@ async function getMongoClient() {
   }
 
   if (!global.__martgptMongoPromise) {
-    const client = new MongoClient(uri, {
-      maxPoolSize: 20,
-      minPoolSize: 1,
-      serverSelectionTimeoutMS: 10000,
-      socketTimeoutMS: 45000
-    });
-
-    global.__martgptMongoPromise = client
-      .connect()
+    global.__martgptMongoPromise = connectMongoWithDnsFallback(uri)
       .then(async (connectedClient) => {
         global.__martgptMongoClient = connectedClient;
         global.__martgptMongoReady = true;
@@ -180,5 +355,7 @@ module.exports = {
   stripMongoId,
   stripMongoIds,
   escapeRegex,
-  getMongoStatus
+  getMongoStatus,
+  buildDirectMongoUri,
+  isSrvDnsError
 };

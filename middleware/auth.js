@@ -10,7 +10,8 @@ const FIREBASE_PROJECT_ID =
 const SUPERADMIN_IDENTIFIERS = [
   'shubham45mgm@gmail.com',
   'shubhamnmore16@gmail.com',
-  'shubhamvmore12@gmail.com'
+  'shubhamvmore12@gmail.com',
+  'shubhamvmore11@gmail.com'
 ];
 
 if (!process.env.JWT_SECRET) {

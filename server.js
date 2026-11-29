@@ -157,6 +157,7 @@ setInterval(checkAndSendScheduledSummaries, 60000);
 
 app.use('/api/auth', authRateLimiter, authRoutes);
 app.use('/api/superadmin', superAdminRoutes);
+app.use('/superadmin', superAdminRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api', apiRoutes);
 

@@ -439,7 +439,8 @@ router.get('/transactions', async (req, res) => {
       filter.createdAt = { $gte: thirtyDaysAgo };
     }
 
-    const maxLimit = Math.min(parseInt(limit) || 500, 1000);
+    const defaultLimit = all === 'true' ? 5000 : 500;
+    const maxLimit = Math.min(parseInt(limit) || defaultLimit, 10000);
     const rows = pool.stripMongoIds(
       await db.collection('transactions')
         .find(filter)
@@ -968,8 +969,9 @@ router.delete('/suppliers/:id', async (req, res) => {
 router.get('/purchases', async (req, res) => {
   try {
     const db = await pool.getDb();
+    const purchaseLimit = Math.min(parseInt(req.query.limit) || 2000, 10000);
     const [purchases, suppliers] = await Promise.all([
-      db.collection('purchases').find({ shopId: req.user.shopId }).sort({ date: -1, createdAt: -1 }).limit(100).toArray(),
+      db.collection('purchases').find({ shopId: req.user.shopId }).sort({ date: -1, createdAt: -1 }).limit(purchaseLimit).toArray(),
       db.collection('suppliers').find({ shopId: req.user.shopId }, { projection: { _id: 0, id: 1, name: 1, phone: 1 } }).toArray()
     ]);
 

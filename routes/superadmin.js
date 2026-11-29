@@ -56,7 +56,7 @@ router.get('/stats', async (req, res) => {
           $group: {
             _id: null,
             count: { $sum: 1 },
-            totalSales: { $sum: { $convert: { input: '$totalAmount', to: 'double', onError: 0, onNull: 0 } } }
+            totalSales: { $sum: { $convert: { input: { $ifNull: ['$totalAmount', '$total'] }, to: 'double', onError: 0, onNull: 0 } } }
           }
         }
       ]).toArray(),
@@ -133,7 +133,7 @@ router.get('/shops', async (req, res) => {
           $group: {
             _id: '$shopId',
             count: { $sum: 1 },
-            volume: { $sum: { $convert: { input: '$totalAmount', to: 'double', onError: 0, onNull: 0 } } }
+            volume: { $sum: { $convert: { input: { $ifNull: ['$totalAmount', '$total'] }, to: 'double', onError: 0, onNull: 0 } } }
           }
         }
       ]).toArray()
@@ -154,16 +154,27 @@ router.get('/shops', async (req, res) => {
       const planName = (s.plan || 'free').toLowerCase();
       const isPaid = planName === 'pro' || planName === 'ultra_pro' || planName === 'plus';
 
+      let daysRemaining = null;
       if (isPaid) {
         if (!expiry || isNaN(expiry.getTime())) {
           status = 'lifetime';
         } else if (expiry > now) {
           const daysLeft = Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
           status = daysLeft <= 7 ? 'expiring_soon' : 'active';
+          daysRemaining = daysLeft;
         } else {
           status = 'expired';
+          daysRemaining = -1;
         }
       }
+
+      let settings = {};
+      try {
+        settings = typeof s.settings === 'string' ? JSON.parse(s.settings) : (s.settings || {});
+      } catch {}
+
+      const hasWhatsApp = Boolean(settings.greenApi?.enabled || settings.greenApi?.idInstance);
+      const whatsAppProvider = settings.whatsappProvider || (settings.greenApi?.enabled ? 'green_api' : 'none');
 
       return {
         shopId: s.shopId,
@@ -176,6 +187,9 @@ router.get('/shops', async (req, res) => {
         upiId: s.upiId,
         plan: s.plan || 'free',
         planExpiry: s.planExpiry || null,
+        daysRemaining,
+        hasWhatsApp,
+        whatsAppProvider,
         createdAt: s.createdAt,
         productCount,
         userCount,
@@ -341,6 +355,131 @@ router.post('/impersonate/:shopId', async (req, res) => {
     res.json({ success: true, token, user: targetUser, shop: targetShop });
   } catch (err) {
     console.error('Super Admin Impersonate Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── 6. POST /api/superadmin/shops (Create New Shop) ──────────────────────────
+router.post('/shops', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const { name, ownerName, phone, email, address, gstNumber, upiId, plan = 'free', durationDays, password } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ error: 'Store name is required' });
+    }
+
+    const cleanEmail = email ? String(email).trim().toLowerCase() : '';
+    const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
+    const shopId = Math.random().toString(36).substring(2, 12);
+    const nowIso = new Date().toISOString();
+
+    let planExpiry = null;
+    if (durationDays && Number(durationDays) > 0) {
+      const exp = new Date();
+      exp.setDate(exp.getDate() + Number(durationDays));
+      planExpiry = exp.toISOString();
+    }
+
+    const rawPlan = (plan || 'free').toLowerCase();
+    const normalizedPlan = rawPlan.includes('ultra')
+      ? 'ultra_pro'
+      : rawPlan.includes('pro')
+      ? 'pro'
+      : rawPlan.includes('plus')
+      ? 'plus'
+      : 'free';
+
+    const newShop = {
+      shopId,
+      name: name.trim(),
+      ownerName: (ownerName || 'Store Owner').trim(),
+      phone: cleanPhone,
+      email: cleanEmail,
+      address: address ? String(address).trim() : '',
+      gstNumber: gstNumber ? String(gstNumber).trim().toUpperCase() : null,
+      upiId: upiId ? String(upiId).trim() : null,
+      plan: normalizedPlan,
+      planExpiry,
+      settings: {
+        invoicePrefix: 'INV',
+        currency: '₹',
+        taxEnabled: true
+      },
+      createdAt: nowIso
+    };
+
+    await db.collection('shops').insertOne(newShop);
+
+    // Create default store admin user if email/password provided
+    const bcrypt = require('bcryptjs');
+    const userEmail = cleanEmail || `${shopId}@martgpt.com`;
+    const userPass = password || '123456';
+    const hashedPassword = await bcrypt.hash(userPass, 10);
+    const uid = 'admin_' + shopId;
+
+    const newUser = {
+      uid,
+      email: userEmail,
+      password: hashedPassword,
+      displayName: (ownerName || name).trim(),
+      role: 'admin',
+      shopId,
+      permissions: [],
+      createdAt: nowIso
+    };
+
+    await db.collection('users').updateOne(
+      { uid },
+      { $set: newUser },
+      { upsert: true }
+    );
+
+    res.json({
+      success: true,
+      message: `Shop "${name}" created successfully!`,
+      shop: pool.stripMongoId(newShop),
+      defaultCredentials: {
+        email: userEmail,
+        password: userPass
+      }
+    });
+  } catch (err) {
+    console.error('Super Admin Create Shop Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── 7. PUT /api/superadmin/shops/:shopId (Update Shop Details) ─────────────────
+router.put('/shops/:shopId', async (req, res) => {
+  const { shopId } = req.params;
+  const { name, ownerName, phone, email, address, gstNumber, upiId } = req.body;
+
+  try {
+    const db = await pool.getDb();
+    const existing = await db.collection('shops').findOne({ shopId });
+    if (!existing) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    const updates = {};
+    if (name !== undefined) updates.name = String(name).trim();
+    if (ownerName !== undefined) updates.ownerName = String(ownerName).trim();
+    if (phone !== undefined) updates.phone = String(phone).replace(/\D/g, '').slice(-10);
+    if (email !== undefined) updates.email = String(email).trim().toLowerCase();
+    if (address !== undefined) updates.address = String(address).trim();
+    if (gstNumber !== undefined) updates.gstNumber = String(gstNumber).trim().toUpperCase();
+    if (upiId !== undefined) updates.upiId = String(upiId).trim();
+
+    await db.collection('shops').updateOne({ shopId }, { $set: updates });
+
+    res.json({
+      success: true,
+      message: 'Store details updated successfully',
+      shopId
+    });
+  } catch (err) {
+    console.error('Super Admin Update Shop Details Error:', err);
     res.status(500).json({ error: err.message });
   }
 });

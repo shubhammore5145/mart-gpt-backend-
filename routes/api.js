@@ -58,6 +58,7 @@ router.get('/public/receipt/:id', async (req, res) => {
       shopPhone: shopDoc?.phone || '',
       shopAddress: shopDoc?.address || '',
       shopGstNumber: shopDoc?.gstNumber || '',
+      shopUpiId: shopDoc?.upiId || '',
       customerName: custDoc?.name || txDoc.customerName || '',
       customerPhone: custDoc?.phone || txDoc.customerPhone || ''
     });

@@ -173,8 +173,8 @@ router.get('/shops', async (req, res) => {
         settings = typeof s.settings === 'string' ? JSON.parse(s.settings) : (s.settings || {});
       } catch {}
 
-      const hasWhatsApp = Boolean(settings.greenApi?.enabled || settings.greenApi?.idInstance);
-      const whatsAppProvider = settings.whatsappProvider || (settings.greenApi?.enabled ? 'green_api' : 'none');
+      const hasWhatsApp = Boolean(settings.whatsappSummaryEnabled || settings.whatsappProvider === 'baileys');
+      const whatsAppProvider = settings.whatsappProvider || 'baileys';
 
       return {
         shopId: s.shopId,

@@ -47,28 +47,14 @@ async function loadShopWhatsappContext(shopId) {
   const db = await pool.getDb();
   const shop = await db.collection('shops').findOne({ shopId }, { projection: { _id: 0 } });
   const settings = parseSettingsSafe(shop?.settings);
-  const greenConfig = settings?.greenApi || null;
-  const provider = settings?.whatsappProvider || (whatsappBot.isValidGreenConfig(greenConfig, { requireEnabled: false }) ? 'green_api' : 'baileys');
-  return { db, shop, settings, greenConfig, provider };
-}
-
-/**
- * Resolves effective Green API config (only active when explicitly enabled) + shop info.
- */
-async function resolveShopDispatchContext(shopId) {
-  const ctx = await loadShopWhatsappContext(shopId);
-  const greenActive = whatsappBot.isValidGreenConfig(ctx.greenConfig, { requireEnabled: true });
-  return {
-    ...ctx,
-    activeGreenConfig: greenActive ? ctx.greenConfig : null
-  };
+  return { db, shop, settings, provider: 'baileys' };
 }
 
 /**
  * Generates and dispatches the daily business summary strictly using that shop's own data & WhatsApp channel.
  */
 async function generateAndSendNightlySummary(shopId, targetPhone) {
-  const { db, shop, activeGreenConfig } = await resolveShopDispatchContext(shopId);
+  const { db, shop } = await loadShopWhatsappContext(shopId);
   const resolvedShop = shop || { shopId, name: 'MartGPT Store', phone: targetPhone };
 
   const recipientPhone = targetPhone || resolvedShop.phone;
@@ -191,7 +177,7 @@ ${lowStockAlert}
 ━━━━━━━━━━━━━━━━━━━
 ✨ *Generated automatically by MartGPT POS*`;
 
-  await whatsappBot.sendMessage(recipientPhone, summaryMessage, resolvedShopId, 3, activeGreenConfig);
+  await whatsappBot.sendMessage(recipientPhone, summaryMessage, resolvedShopId, 3);
   return { success: true, message: 'Nightly summary sent to ' + recipientPhone, preview: summaryMessage };
 }
 
@@ -199,52 +185,17 @@ ${lowStockAlert}
 router.use(requireAuth);
 
 router.get('/status', async (req, res) => {
-  const shopId = req.user.shopId;
+  const shopId = req.query?.shopId || req.headers['x-shop-id'] || req.user?.shopId || 'default';
   const isServerless = Boolean(process.env.VERCEL);
 
   try {
-    const { greenConfig, provider } = await loadShopWhatsappContext(shopId);
     const baileysStatus = isServerless
-      ? { shopId, status: 'DISCONNECTED', qr: null, info: null, error: null, hasSavedSession: false }
+      ? { shopId, status: 'DISCONNECTED', qr: null, rawQr: null, info: null, error: null, hasSavedSession: false }
       : whatsappBot.getStatus(shopId);
-
-    const hasGreenCreds = whatsappBot.isValidGreenConfig(greenConfig, { requireEnabled: false });
-    if (hasGreenCreds) {
-      const greenSt = await whatsappBot.checkGreenApiStatus(greenConfig);
-      if (greenSt.isAuthorized) {
-        if (greenConfig.enabled === true) {
-          return res.json({
-            shopId,
-            status: 'CONNECTED',
-            provider: 'green_api',
-            autoSendEnabled: true,
-            info: greenSt.info || { phone: '', pushname: 'Green API' },
-            error: null
-          });
-        }
-        return res.json({
-          shopId,
-          status: 'DISABLED',
-          provider: 'green_api',
-          autoSendEnabled: false,
-          info: greenSt.info || { phone: '', pushname: 'Green API' },
-          error: 'Green API is linked, but automatic checkout billing is turned OFF in Settings -> WhatsApp.'
-        });
-      }
-      if (provider === 'green_api' && baileysStatus.status !== 'CONNECTED') {
-        return res.json({
-          shopId,
-          status: greenSt.state === 'notAuthorized' ? 'NEEDS_QR' : 'DISCONNECTED',
-          provider: 'green_api',
-          autoSendEnabled: Boolean(greenConfig.enabled),
-          error: greenSt.message
-        });
-      }
-    }
 
     return res.json({
       ...baileysStatus,
-      provider: baileysStatus.status === 'CONNECTED' ? 'baileys' : provider,
+      provider: 'baileys',
       autoSendEnabled: baileysStatus.status === 'CONNECTED'
     });
   } catch (err) {
@@ -255,16 +206,16 @@ router.get('/status', async (req, res) => {
 router.post('/start', (req, res) => {
   if (process.env.VERCEL) {
     return res.status(400).json({
-      error: 'Baileys local bot cannot run on serverless Vercel hosting. Please configure Green API (Cloud) in Settings -> WhatsApp.'
+      error: 'WhatsApp bot cannot run on serverless Vercel hosting. Please run the backend server.'
     });
   }
-  const shopId = req.user.shopId;
+  const shopId = req.body?.shopId || req.query?.shopId || req.headers['x-shop-id'] || req.user?.shopId || 'default';
   whatsappBot.initializeWhatsApp(shopId);
   res.json({ success: true, message: `WhatsApp initialization started for shop ${shopId}` });
 });
 
 router.post('/logout', async (req, res) => {
-  const shopId = req.user.shopId;
+  const shopId = req.body?.shopId || req.query?.shopId || req.headers['x-shop-id'] || req.user?.shopId || 'default';
   await whatsappBot.logout(shopId);
   res.json({ success: true, message: `WhatsApp logged out for shop ${shopId}` });
 });
@@ -276,8 +227,7 @@ router.post('/send', async (req, res) => {
     return res.status(400).json({ error: 'Phone and message are required' });
   }
   try {
-    const { activeGreenConfig } = await resolveShopDispatchContext(shopId);
-    await whatsappBot.sendMessage(phone, message, shopId, 3, activeGreenConfig);
+    await whatsappBot.sendMessage(phone, message, shopId);
     res.json({ success: true, message: 'Message sent successfully' });
   } catch (error) {
     console.error(`WhatsApp send error for shop ${shopId}:`, error.message);
@@ -292,8 +242,7 @@ router.post('/send-bill', async (req, res) => {
     return res.status(400).json({ error: 'Phone and message are required' });
   }
   try {
-    const { activeGreenConfig } = await resolveShopDispatchContext(shopId);
-    await whatsappBot.sendMessage(phone, message, shopId, 3, activeGreenConfig);
+    await whatsappBot.sendMessage(phone, message, shopId);
     res.json({ success: true, message: `WhatsApp bill #${billNo || ''} sent to +91 ${phone}` });
   } catch (error) {
     console.error(`WhatsApp send-bill error for shop ${shopId}:`, error.message);
@@ -309,13 +258,12 @@ router.post('/bulk-reminder', async (req, res) => {
   }
 
   try {
-    const { shop, activeGreenConfig } = await resolveShopDispatchContext(shopId);
+    const { shop } = await loadShopWhatsappContext(shopId);
     const baileysReady = !process.env.VERCEL && whatsappBot.getStatus(shopId).status === 'CONNECTED';
-    const greenReady = activeGreenConfig ? (await whatsappBot.checkGreenApiStatus(activeGreenConfig)).isAuthorized : false;
 
-    if (!baileysReady && !greenReady) {
+    if (!baileysReady) {
       return res.status(400).json({
-        error: 'Store WhatsApp is not connected or auto-sending is turned OFF. Please connect & enable WhatsApp in Settings.',
+        error: 'Store WhatsApp is not connected. Please go to Settings -> WhatsApp and scan the QR code to connect.',
         notConnected: true
       });
     }
@@ -340,7 +288,7 @@ router.post('/bulk-reminder', async (req, res) => {
       const message = `🙏 *Hello ${c.name},*\n\nThis is a gentle reminder from *${currentShopName}*:\nYour outstanding balance is: *₹${rawBalance.toFixed(2)}*.\n\nPlease clear the balance at your earliest convenience. Feel free to contact us for any queries.\n\nThank you! 💐`;
 
       try {
-        await whatsappBot.sendMessage(c.phone, message, shopId, 3, activeGreenConfig);
+        await whatsappBot.sendMessage(c.phone, message, shopId);
         results.sent++;
         results.details.push({ name: c.name, phone: c.phone, status: 'sent' });
         await new Promise((r) => setTimeout(r, 700));

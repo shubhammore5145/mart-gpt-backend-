@@ -46,6 +46,7 @@ function getSessionState(shopId = 'default') {
       shopId: cleanId,
       sock: null,
       qrCodeDataUrl: null,
+      rawQr: null,
       clientStatus: hasSavedCredentials(cleanId) ? 'CONNECTING' : 'DISCONNECTED',
       clientInfo: null,
       lastError: null,
@@ -67,60 +68,12 @@ function formatPhoneNumber(phone) {
   return clean;
 }
 
-function isValidGreenConfig(cfg, { requireEnabled = true } = {}) {
-  if (!cfg || typeof cfg !== 'object') return false;
-  const id = String(cfg.idInstance || '').trim();
-  const tok = String(cfg.apiTokenInstance || '').trim();
-  if (!id || !tok || id.includes('@')) return false;
-  if (requireEnabled && cfg.enabled !== true) return false;
-  return true;
+function isValidGreenConfig() {
+  return false;
 }
 
-async function checkGreenApiStatus(greenConfig = {}) {
-  const idInstance = String(greenConfig.idInstance || '').trim();
-  const apiTokenInstance = String(greenConfig.apiTokenInstance || '').trim();
-  const apiUrl = String(greenConfig.apiUrl || 'https://api.green-api.com').trim().replace(/\/+$/, '');
-
-  if (!idInstance || !apiTokenInstance) {
-    return { configured: false, isAuthorized: false, state: 'not_configured', message: 'Not configured' };
-  }
-  if (idInstance.includes('@')) {
-    return { configured: false, isAuthorized: false, state: 'error', message: 'Invalid Instance ID (must be numeric, not email)' };
-  }
-
-  try {
-    const res = await fetch(`${apiUrl}/waInstance${idInstance}/getStateInstance/${apiTokenInstance}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000)
-    });
-    if (!res.ok) {
-      return { configured: true, isAuthorized: false, state: 'error', message: `Green API HTTP ${res.status}` };
-    }
-    const data = await res.json();
-    const state = data?.stateInstance || 'unknown';
-    if (state === 'authorized') {
-      let info = { phone: '', pushname: 'Green API' };
-      try {
-        const devRes = await fetch(`${apiUrl}/waInstance${idInstance}/getDeviceInfo/${apiTokenInstance}`, {
-          signal: AbortSignal.timeout(5000)
-        });
-        if (devRes.ok) {
-          const dev = await devRes.json();
-          info = { phone: dev.phone || '', pushname: dev.pushname || 'Green API' };
-        }
-      } catch {}
-      return { configured: true, isAuthorized: true, state: 'authorized', info, message: 'Green API authorized' };
-    }
-    return {
-      configured: true,
-      isAuthorized: false,
-      state,
-      message: state === 'notAuthorized' ? 'Green API QR scan required.' : `Green API state: ${state}`
-    };
-  } catch (err) {
-    return { configured: true, isAuthorized: false, state: 'error', message: err.message || 'Green API check failed' };
-  }
+async function checkGreenApiStatus() {
+  return { configured: false, isAuthorized: false, state: 'disabled', message: 'Green API has been removed.' };
 }
 
 // ─── MongoDB Backup for Baileys Multi-Tenant Sessions (survives Render restarts) ───
@@ -207,19 +160,35 @@ async function connectShop(shopId = 'default') {
 
   try {
     const authDir = getAuthDir(cleanId);
-    if (!hasSavedCredentials(cleanId) && cleanId !== 'default') {
+    if (!hasSavedCredentials(cleanId)) {
+      // Purge any orphan files if creds.json does not exist so Baileys gets a fresh handshake
       try {
-        const pool = require('./db');
-        const db = await pool.getDb();
-        const saved = await db.collection('whatsapp_sessions').findOne({ shopId: cleanId });
-        if (saved?.files) {
-          hydrateSessionFiles(cleanId, saved.files);
+        const files = fs.readdirSync(authDir);
+        for (const file of files) {
+          fs.rmSync(path.join(authDir, file), { recursive: true, force: true });
         }
       } catch {}
+
+      if (cleanId !== 'default') {
+        try {
+          const pool = require('./db');
+          const db = await Promise.race([
+            pool.getDb(),
+            new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 2000))
+          ]);
+          const saved = await db.collection('whatsapp_sessions').findOne({ shopId: cleanId });
+          if (saved?.files) {
+            hydrateSessionFiles(cleanId, saved.files);
+          }
+        } catch {}
+      }
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({
+    const { version } = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 2500))
+    ]).catch(() => ({
       version: [2, 3000, 1015901307]
     }));
 
@@ -245,7 +214,7 @@ async function connectShop(shopId = 'default') {
       auth: state,
       logger: silentLogger,
       printQRInTerminal: false,
-      browser: Browsers.ubuntu(`MartGPT-${cleanId}`),
+      browser: Browsers.windows('Desktop'),
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 25000,
@@ -275,22 +244,26 @@ async function connectShop(shopId = 'default') {
           console.log(`[WhatsApp - Shop ${cleanId}] QR scan timed out; pausing session cleanly.`);
           session.clientStatus = 'DISCONNECTED';
           session.qrCodeDataUrl = null;
+          session.rawQr = null;
           session.lastError = 'QR code expired. Click "Start Local WhatsApp Bot" to generate a new QR.';
           try { sock.ws?.close(); } catch {}
           return;
         }
-        session.clientStatus = 'NEEDS_QR';
+
+        session.rawQr = qr;
         try {
           session.qrCodeDataUrl = await qrcode.toDataURL(qr, { margin: 2, scale: 7 });
-          console.log(`[WhatsApp - Shop ${cleanId}] QR code generated — ready in Settings.`);
         } catch (e) {
           console.error(`[WhatsApp - Shop ${cleanId}] QR generation error:`, e.message);
         }
+        session.clientStatus = 'NEEDS_QR';
+        console.log(`[WhatsApp - Shop ${cleanId}] QR code generated — ready in Settings.`);
       }
 
       if (connection === 'open') {
         session.clientStatus = 'CONNECTED';
         session.qrCodeDataUrl = null;
+        session.rawQr = null;
         session.lastError = null;
         session.reconnectAttempts = 0;
         session.qrEmittedCount = 0;
@@ -329,17 +302,20 @@ async function connectShop(shopId = 'default') {
           session.clientStatus = 'DISCONNECTED';
           session.clientInfo = null;
           session.qrCodeDataUrl = null;
+          session.rawQr = null;
           session.lastError = 'Session logged out. Please scan QR again.';
           try { fs.rmSync(authDir, { recursive: true, force: true }); } catch {}
           deleteDbSession(cleanId).catch(() => {});
           console.log(`[WhatsApp - Shop ${cleanId}] Session cleared.`);
         } else if (isReplaced) {
           session.clientStatus = 'DISCONNECTED';
+          session.rawQr = null;
           session.lastError = 'Connection replaced by another session.';
         } else if (isRestartRequired) {
           console.log(`[WhatsApp - Shop ${cleanId}] QR scanned & paired! Finalizing credentials...`);
           session.clientStatus = 'PAIRING';
           session.qrCodeDataUrl = null;
+          session.rawQr = null;
           session.lastError = null;
           session.reconnectAttempts = 0;
           if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
@@ -351,6 +327,7 @@ async function connectShop(shopId = 'default') {
           // Never infinite-loop on an unpaired QR session
           session.clientStatus = 'DISCONNECTED';
           session.qrCodeDataUrl = null;
+          session.rawQr = null;
           session.lastError = 'QR session closed before scanning. Click Start Bot when ready to scan.';
         } else {
           session.reconnectAttempts = (session.reconnectAttempts || 0) + 1;
@@ -400,11 +377,12 @@ async function waitForReady(shopId = 'default', timeoutMs = 12000) {
 function initializeWhatsApp(shopId = 'default') {
   const cleanId = cleanShopKey(shopId);
   const session = getSessionState(cleanId);
-  if (session.clientStatus === 'CONNECTED' || session.clientStatus === 'PAIRING' || session.isConnecting) {
+  if (session.clientStatus === 'CONNECTED' || session.clientStatus === 'PAIRING') {
     return;
   }
   session.reconnectAttempts = 0;
   session.qrEmittedCount = 0;
+  session.isConnecting = false;
   connectShop(cleanId).catch(err => {
     session.lastError = err.message || String(err);
     session.clientStatus = 'DISCONNECTED';
@@ -419,6 +397,7 @@ function getStatus(shopId = 'default') {
       shopId: cleanId,
       status: hasSavedCredentials(cleanId) ? 'CONNECTING' : 'DISCONNECTED',
       qr: null,
+      rawQr: null,
       info: null,
       error: null,
       hasSavedSession: hasSavedCredentials(cleanId)
@@ -428,6 +407,7 @@ function getStatus(shopId = 'default') {
     shopId: cleanId,
     status: session.clientStatus,
     qr: session.qrCodeDataUrl,
+    rawQr: session.rawQr || null,
     info: session.clientInfo,
     error: session.lastError,
     hasSavedSession: hasSavedCredentials(cleanId)
@@ -442,78 +422,26 @@ function getActiveSessionCount() {
   return connected;
 }
 
-async function sendViaGreenApi(phoneNumber, message, greenConfig = {}) {
-  const idInstance = String(greenConfig.idInstance || process.env.GREEN_API_ID_INSTANCE || '').trim();
-  const apiTokenInstance = String(greenConfig.apiTokenInstance || process.env.GREEN_API_TOKEN_INSTANCE || '').trim();
-  const apiUrl = String(greenConfig.apiUrl || process.env.GREEN_API_URL || 'https://api.green-api.com').trim().replace(/\/+$/, '');
-
-  if (!idInstance || !apiTokenInstance) {
-    return null;
-  }
-  if (idInstance.includes('@')) {
-    throw new Error('Invalid Green API Instance ID (numeric ID required, not email).');
-  }
-
-  const clean = formatPhoneNumber(phoneNumber);
-  if (clean.length < 10) {
-    throw new Error('Invalid phone number: ' + phoneNumber);
-  }
-  const chatId = `${clean}@c.us`;
-  const url = `${apiUrl}/waInstance${idInstance}/sendMessage/${apiTokenInstance}`;
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ chatId, message }),
-    signal: AbortSignal.timeout(15000)
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Green API HTTP ${response.status}: ${errText}`);
-  }
-
-  const data = await response.json();
-  console.log(`[Green API] Message delivered to ${chatId} (ID: ${data.idMessage})`);
-  return { success: true, idMessage: data.idMessage };
+async function sendViaGreenApi() {
+  return null;
 }
 
-async function sendMessage(phoneNumber, message, shopId = 'default', maxRetries = 3, greenConfig = null) {
+async function sendMessage(phoneNumber, message, shopId = 'default', maxRetries = 3) {
   const cleanId = cleanShopKey(shopId);
   const clean = formatPhoneNumber(phoneNumber);
   if (clean.length < 10) {
     throw new Error('Invalid phone number: ' + phoneNumber);
   }
 
-  const greenActive = isValidGreenConfig(greenConfig, { requireEnabled: true });
-  const envGreenActive = !greenConfig && Boolean(process.env.GREEN_API_ID_INSTANCE && process.env.GREEN_API_TOKEN_INSTANCE);
-  let greenError = null;
-
-  if (greenActive || envGreenActive) {
-    try {
-      const gaResult = await sendViaGreenApi(phoneNumber, message, greenConfig || {});
-      if (gaResult) return gaResult;
-    } catch (gaErr) {
-      greenError = gaErr;
-      console.warn(`[WhatsApp - Shop ${cleanId}] Green API dispatch failed:`, gaErr.message);
-    }
-  }
-
   const session = getSessionState(cleanId);
 
   if (!hasSavedCredentials(cleanId) && session.clientStatus !== 'CONNECTED') {
-    if (greenError) {
-      throw new Error(`Green API delivery failed: ${greenError.message}`);
-    }
-    throw new Error(`WhatsApp is not linked or auto-sending is turned OFF for shop (${cleanId}). Please connect and enable WhatsApp in Settings -> WhatsApp.`);
+    throw new Error(`WhatsApp bot (${cleanId}) is not linked. Please go to Settings -> WhatsApp and scan the QR code.`);
   }
 
   const isReady = await waitForReady(cleanId, 12000);
   if (!isReady || !session.sock || session.clientStatus !== 'CONNECTED') {
-    if (greenError) {
-      throw new Error(`Green API delivery failed: ${greenError.message}`);
-    }
-    throw new Error(`WhatsApp bot (${cleanId}) is not connected (Status: ${session.clientStatus}). Please reconnect in Settings.`);
+    throw new Error(`WhatsApp bot (${cleanId}) is not connected (Status: ${session.clientStatus}). Please scan the QR code again in Settings -> WhatsApp.`);
   }
 
   const jid = clean + '@s.whatsapp.net';
@@ -547,18 +475,24 @@ async function logout(shopId = 'default') {
     session.reconnectTimer = null;
   }
   if (session.sock) {
-    try { await session.sock.logout(); } catch {}
+    try {
+      session.sock.ev.removeAllListeners();
+      await session.sock.logout().catch(() => {});
+      session.sock.ws?.close();
+    } catch {}
     session.sock = null;
   }
   session.clientStatus = 'DISCONNECTED';
   session.qrCodeDataUrl = null;
+  session.rawQr = null;
   session.clientInfo = null;
   session.lastError = null;
   session.isConnecting = false;
+  const authDir = getAuthDir(cleanId);
   try {
-    fs.rmSync(session.authDir, { recursive: true, force: true });
+    fs.rmSync(authDir, { recursive: true, force: true });
   } catch {}
-  await deleteDbSession(cleanId);
+  await deleteDbSession(cleanId).catch(() => {});
   console.log(`[WhatsApp - Shop ${cleanId}] Logged out and session cleared.`);
 }
 

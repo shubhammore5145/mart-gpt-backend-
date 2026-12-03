@@ -130,8 +130,7 @@ async function checkAndSendScheduledSummaries() {
       } catch {}
 
       const baileysConnected = whatsappBot.getStatus(shop.shopId).status === 'CONNECTED';
-      const greenConfigured = whatsappBot.isValidGreenConfig(settings.greenApi, { requireEnabled: true });
-      if (!baileysConnected && !greenConfigured) continue;
+      if (!baileysConnected) continue;
 
       const isEnabled = settings.whatsappSummaryEnabled !== false;
       const targetTime = settings.whatsappSummaryTime || '21:30';

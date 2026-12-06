@@ -12,7 +12,7 @@ const MONGODB_URI = process.env.MONGODB_URI || '';
 const PUBLIC_DNS_SERVERS = ['8.8.8.8', '1.1.1.1', '8.8.4.4'];
 const MONGO_CLIENT_OPTIONS = {
   maxPoolSize: 20,
-  minPoolSize: 1,
+  minPoolSize: 2,
   serverSelectionTimeoutMS: 10000,
   socketTimeoutMS: 45000
 };
@@ -268,6 +268,7 @@ async function ensureIndexes(db) {
     db.collection('customers').createIndex({ shopId: 1, isDeleted: 1 }),
     db.collection('transactions').createIndex({ id: 1 }, { unique: true }),
     db.collection('transactions').createIndex({ shopId: 1, createdAt: -1 }),
+    db.collection('transactions').createIndex({ shopId: 1, isDeleted: 1, createdAt: -1 }),
     db.collection('expenses').createIndex({ id: 1 }, { unique: true }),
     db.collection('expenses').createIndex({ shopId: 1, date: -1 }),
     db.collection('udhar_transactions').createIndex({ id: 1 }, { unique: true }),

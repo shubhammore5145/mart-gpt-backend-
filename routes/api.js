@@ -456,7 +456,12 @@ router.get('/transactions', async (req, res) => {
       else if (typeof dt === 'string' && !dt.includes('Z') && !dt.includes('+')) {
         dt = dt.replace(' ', 'T') + 'Z';
       }
-      const parsedItems = Array.isArray(r.items) ? r.items : parseJsonSafe(r.items, []);
+      const rawItems = Array.isArray(r.items) ? r.items : parseJsonSafe(r.items, []);
+      const parsedItems = rawItems.map((it) => {
+        if (!it || typeof it !== 'object') return it;
+        const { imageUrl, variants, ...rest } = it;
+        return rest;
+      });
       return { ...r, createdAt: dt, items: parsedItems };
     });
 
@@ -492,58 +497,113 @@ router.post('/transactions', async (req, res) => {
   const {
     id, subtotal, taxAmount, discountAmount, totalAmount,
     paymentMethod, customerId, items, createdAt, splitAmounts,
-    cashTendered, changeReturn
+    cashTendered, changeReturn, newCustomer
   } = req.body;
 
   try {
     const txId = id || crypto.randomUUID();
     const txCreatedAt = createdAt ? new Date(createdAt).toISOString() : new Date().toISOString();
-    const parsedItems = Array.isArray(items) ? items : parseJsonSafe(items, []);
+    const rawItems = Array.isArray(items) ? items : parseJsonSafe(items, []);
+    // Strip heavy non-billing blobs (like base64 imageUrl / variants) to keep documents compact & fast
+    const parsedItems = rawItems.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const { imageUrl, variants, ...rest } = it;
+      return rest;
+    });
     const numTotal = Number(totalAmount || 0);
+    const shopId = req.user.shopId;
 
-    await pool.withTransaction(async (db, session) => {
-      await db.collection('transactions').insertOne(
-        {
-          id: txId,
-          shopId: req.user.shopId,
-          subtotal: Number(subtotal || 0),
-          taxAmount: Number(taxAmount || 0),
-          discountAmount: Number(discountAmount || 0),
-          totalAmount: numTotal,
-          paymentMethod: paymentMethod || 'cash',
-          ...(splitAmounts ? { splitAmounts } : {}),
-          ...(cashTendered !== undefined ? { cashTendered: Number(cashTendered) } : {}),
-          ...(changeReturn !== undefined ? { changeReturn: Number(changeReturn) } : {}),
-          customerId: customerId || null,
-          items: parsedItems,
-          createdAt: txCreatedAt,
-          isDeleted: 0,
-          deletedAt: null
-        },
-        { session }
-      );
-
-      for (const item of parsedItems) {
-        if (item.id && item.qty) {
-          await db.collection('products').updateOne(
-            { id: item.id, shopId: req.user.shopId },
-            { $inc: { stock: -Number(item.qty) } },
-            { session }
-          );
+    // Aggregate stock decrements by product id for a single bulkWrite round-trip
+    const stockDecMap = new Map();
+    for (const item of parsedItems) {
+      if (item?.isCustom || String(item?.id || '').startsWith('custom_')) continue;
+      if (item?.id && item?.qty) {
+        const dec = Number(item.qty);
+        if (dec > 0) {
+          stockDecMap.set(item.id, (stockDecMap.get(item.id) || 0) + dec);
         }
       }
-
-      const loyaltyPointsEarned = Math.floor(numTotal / 100);
-      let udharAmountToAdd = 0;
-      if (paymentMethod === 'udhar') {
-        udharAmountToAdd = numTotal;
-      } else if (paymentMethod === 'split' && splitAmounts?.udhar) {
-        udharAmountToAdd = Number(splitAmounts.udhar) || 0;
+    }
+    const stockBulkOps = Array.from(stockDecMap.entries()).map(([prodId, decQty]) => ({
+      updateOne: {
+        filter: { id: prodId, shopId },
+        update: { $inc: { stock: -decQty } }
       }
+    }));
 
-      if (udharAmountToAdd > 0 && customerId) {
+    const txDoc = {
+      id: txId,
+      shopId,
+      subtotal: Number(subtotal || 0),
+      taxAmount: Number(taxAmount || 0),
+      discountAmount: Number(discountAmount || 0),
+      totalAmount: numTotal,
+      paymentMethod: paymentMethod || 'cash',
+      ...(splitAmounts ? { splitAmounts } : {}),
+      ...(cashTendered !== undefined ? { cashTendered: Number(cashTendered) } : {}),
+      ...(changeReturn !== undefined ? { changeReturn: Number(changeReturn) } : {}),
+      customerId: customerId || null,
+      items: parsedItems,
+      createdAt: txCreatedAt,
+      isDeleted: 0,
+      deletedAt: null
+    };
+
+    const loyaltyPointsEarned = Math.floor(numTotal / 100);
+    let udharAmountToAdd = 0;
+    if (paymentMethod === 'udhar') {
+      udharAmountToAdd = numTotal;
+    } else if (paymentMethod === 'split' && splitAmounts?.udhar) {
+      udharAmountToAdd = Number(splitAmounts.udhar) || 0;
+    }
+
+    const upsertNewCustomerOp = async (db, session) => {
+      if (!newCustomer || !customerId) return;
+      const custFilter = { id: customerId, shopId };
+      const custUpdate = {
+        $setOnInsert: {
+          id: customerId,
+          shopId,
+          name: newCustomer.name || 'New Customer',
+          phone: newCustomer.phone || '',
+          address: newCustomer.address || '',
+          balance: 0,
+          aadharNumber: newCustomer.aadharNumber || null,
+          photoUrl: newCustomer.photoUrl || null,
+          aadharPhotoUrl: newCustomer.aadharPhotoUrl || null,
+          visits: 0,
+          totalSpent: 0,
+          loyaltyPoints: 0,
+          isDeleted: 0,
+          createdAt: newCustomer.createdAt || txCreatedAt
+        }
+      };
+      await db.collection('customers').updateOne(
+        custFilter,
+        custUpdate,
+        session ? { upsert: true, session } : { upsert: true }
+      );
+    };
+
+    if (udharAmountToAdd > 0 && customerId) {
+      // Atomic multi-collection transaction when Udhar balance + ledger entry are involved
+      await pool.withTransaction(async (db, session) => {
+        await upsertNewCustomerOp(db, session);
+
+        const existingTx = await db.collection('transactions').findOne(
+          { id: txId },
+          { projection: { _id: 1 }, session }
+        );
+        if (existingTx) return;
+
+        await db.collection('transactions').insertOne(txDoc, { session });
+
+        if (stockBulkOps.length > 0) {
+          await db.collection('products').bulkWrite(stockBulkOps, { session, ordered: false });
+        }
+
         await db.collection('customers').updateOne(
-          { id: customerId, shopId: req.user.shopId },
+          { id: customerId, shopId },
           {
             $inc: {
               balance: udharAmountToAdd,
@@ -558,29 +618,51 @@ router.post('/transactions', async (req, res) => {
         await db.collection('udhar_transactions').insertOne(
           {
             id: crypto.randomUUID(),
-            shopId: req.user.shopId,
+            shopId,
             customerId,
             amount: udharAmountToAdd,
             type: 'credit',
-            notes: `Split checkout #${txId.slice(-6).toUpperCase()}`,
+            notes: `POS bill #${txId.slice(-6).toUpperCase()}`,
             createdAt: txCreatedAt
           },
           { session }
         );
-      } else if (customerId) {
-        await db.collection('customers').updateOne(
-          { id: customerId, shopId: req.user.shopId },
-          {
-            $inc: {
-              totalSpent: numTotal,
-              visits: 1,
-              loyaltyPoints: loyaltyPointsEarned
-            }
-          },
-          { session }
-        );
+      });
+    } else {
+      // Fast-path for Cash / UPI bills: parallel single-round-trip operations without 2PC transaction overhead
+      const db = await pool.getDb();
+      try {
+        await db.collection('transactions').insertOne(txDoc);
+      } catch (insErr) {
+        if (insErr?.code === 11000) {
+          return res.json({ success: true, id: txId, deduplicated: true });
+        }
+        throw insErr;
       }
-    });
+
+      const followUps = [];
+      if (stockBulkOps.length > 0) {
+        followUps.push(db.collection('products').bulkWrite(stockBulkOps, { ordered: false }));
+      }
+      if (customerId) {
+        followUps.push((async () => {
+          await upsertNewCustomerOp(db);
+          await db.collection('customers').updateOne(
+            { id: customerId, shopId },
+            {
+              $inc: {
+                totalSpent: numTotal,
+                visits: 1,
+                loyaltyPoints: loyaltyPointsEarned
+              }
+            }
+          );
+        })());
+      }
+      if (followUps.length > 0) {
+        await Promise.all(followUps);
+      }
+    }
 
     res.json({ success: true, id: txId });
   } catch (error) {

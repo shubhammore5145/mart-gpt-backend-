@@ -229,6 +229,11 @@ function startKeepAlive() {
 app.listen(port, () => {
   console.log(`🚀 MartGPT Server running on http://localhost:${port}`);
 
+  // Pre-warm MongoDB connection pool so the first bill checkout is instant
+  pool.getDb().catch((err) => {
+    console.warn('MongoDB startup warmup notice:', err.message);
+  });
+
   // Auto-restore saved WhatsApp bot sessions for shops that have connected
   setTimeout(() => {
     try {

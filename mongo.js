@@ -264,6 +264,11 @@ async function ensureIndexes(db) {
     db.collection('products').createIndex({ id: 1 }, { unique: true }),
     db.collection('products').createIndex({ shopId: 1, isDeleted: 1 }),
     db.collection('products').createIndex({ shopId: 1, barcode: 1 }),
+    db.collection('products').createIndex({ shopId: 1, isDeleted: 1, barcode: 1 }),
+    db.collection('products').createIndex({ shopId: 1, category: 1 }),
+    db.collection('products').createIndex({ shopId: 1, brand: 1 }),
+    db.collection('external_barcode_cache').createIndex({ barcode: 1 }, { unique: true }),
+    db.collection('external_barcode_cache').createIndex({ cachedAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 }),
     db.collection('customers').createIndex({ id: 1 }, { unique: true }),
     db.collection('customers').createIndex({ shopId: 1, isDeleted: 1 }),
     db.collection('transactions').createIndex({ id: 1 }, { unique: true }),
@@ -296,7 +301,12 @@ async function ensureIndexes(db) {
     db.collection('stock_movements').createIndex({ shopId: 1, createdAt: -1 }),
     db.collection('cash_counter_closings').createIndex({ id: 1 }, { unique: true }),
     db.collection('cash_counter_closings').createIndex({ shopId: 1, closedAt: -1 }),
-    db.collection('whatsapp_sessions').createIndex({ shopId: 1 }, { unique: true })
+    db.collection('whatsapp_sessions').createIndex({ shopId: 1 }, { unique: true }),
+    db.collection('supplier_payments').createIndex({ id: 1 }, { unique: true }),
+    db.collection('supplier_payments').createIndex({ shopId: 1, createdAt: -1 }),
+    db.collection('supplier_payments').createIndex({ shopId: 1, supplierId: 1 }),
+    db.collection('audit_logs').createIndex({ id: 1 }, { unique: true }),
+    db.collection('audit_logs').createIndex({ shopId: 1, createdAt: -1 })
   ]);
 }
 

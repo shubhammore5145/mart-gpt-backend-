@@ -23,6 +23,215 @@ function parseJsonSafe(val, fallback) {
   return fallback;
 }
 
+async function recordAuditLog(db, req, { action, entityType, entityId = null, summary, details = null }) {
+  try {
+    if (!req?.user?.shopId) return;
+    const actorName = req.user.name || req.user.displayName || req.user.email || req.user.uid || 'Staff';
+    await db.collection('audit_logs').insertOne({
+      id: crypto.randomUUID(),
+      shopId: req.user.shopId,
+      actorUid: req.user.uid || null,
+      actorName: String(actorName),
+      actorRole: req.user.role || 'cashier',
+      action: String(action || ''),
+      entityType: String(entityType || ''),
+      entityId: entityId ? String(entityId) : null,
+      summary: String(summary || ''),
+      details,
+      createdAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.warn('Audit log write skipped:', err?.message || err);
+  }
+}
+
+// ── External Open Food Facts Helpers, Normalization & Rate-Limit State ───────
+const offInFlightLookups = new Map();
+const offSearchMemCache = new Map(); // query -> { expiresAt, items }
+const offRateWindowMap = new Map(); // shopId -> { count, resetAt }
+const OFF_RATE_LIMIT_PER_MIN = 35;
+
+function normalizeBarcodeInput(raw) {
+  const cleaned = String(raw || '').trim().replace(/\s+/g, '');
+  if (!cleaned) return '';
+  if (!/^[a-zA-Z0-9_-]{4,32}$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function checkExternalRateLimit(shopId) {
+  const now = Date.now();
+  const key = shopId || 'global';
+  let rec = offRateWindowMap.get(key);
+  if (!rec || now > rec.resetAt) {
+    rec = { count: 0, resetAt: now + 60 * 1000 };
+  }
+  rec.count += 1;
+  offRateWindowMap.set(key, rec);
+  return rec.count <= OFF_RATE_LIMIT_PER_MIN;
+}
+
+function mapOffCategoryToKirana(rawCategories = '', rawTags = []) {
+  const text = `${rawCategories} ${(Array.isArray(rawTags) ? rawTags.join(' ') : '')}`.toLowerCase();
+  if (/milk|dairy|butter|cheese|paneer|yogurt|curd|ghee/.test(text)) return 'Dairy';
+  if (/biscuit|cookie|snack|chip|crisp|namkeen|noodle|pasta|chocolate|candy|sweet/.test(text)) return 'Snacks';
+  if (/beverage|drink|juice|tea|coffee|soda|cola|water|milkshake/.test(text)) return 'Beverages';
+  if (/flour|atta|rice|dal|lentil|pulse|grain|cereal|wheat|sugar|salt|oats|poha/.test(text)) return 'Grains & Pulses';
+  if (/spice|masala|condiment|sauce|ketchup|pickle|chutney|herb|pepper|turmeric/.test(text)) return 'Spices';
+  if (/oil|sunflower|mustard oil|olive oil|cooking oil/.test(text)) return 'Edible Oils & Ghee';
+  if (/bread|bakery|cake|rusk|bun|pastry/.test(text)) return 'Bakery';
+  if (/soap|shampoo|toothpaste|tooth|cream|lotion|cosmetic|hygiene|personal care/.test(text)) return 'Personal Care';
+  if (/detergent|cleaner|wash|dish|cleaning|home care/.test(text)) return 'Home Care';
+  if (/baby|infant|diaper/.test(text)) return 'Baby Care';
+  if (/nut|almond|cashew|raisin|dry fruit/.test(text)) return 'Dry Fruits & Nuts';
+  if (/frozen|ice cream/.test(text)) return 'Frozen Food';
+  return 'Other';
+}
+
+function parseWeightAndUnit(quantityStr = '', prodQty, prodUnit) {
+  const qStr = String(quantityStr || '').trim();
+  const raw = `${qStr} ${prodQty || ''}${prodUnit || ''}`.toLowerCase();
+  let unit = 'pcs';
+  if (/\bkg\b|\bkilogram/.test(raw)) unit = 'kg';
+  else if (/\bgm\b|\bg\b|\bgram/.test(raw)) unit = 'gm';
+  else if (/\bltr\b|\bl\b|\blitre|\bliter/.test(raw)) unit = 'ltr';
+  else if (/\bml\b|\bmillilit/.test(raw)) unit = 'ml';
+  else if (/\bpkt\b|\bpack|\bsachet|\bpouch/.test(raw)) unit = 'pkt';
+  else if (/\bbox\b/.test(raw)) unit = 'box';
+
+  const weight = qStr || (prodQty ? `${prodQty}${prodUnit ? ' ' + prodUnit : ''}` : '');
+  return { unit, weight: weight.trim() };
+}
+
+function extractSubcategory(rawCategories = '', rawTags = []) {
+  if (Array.isArray(rawTags) && rawTags.length > 0) {
+    const lastTag = String(rawTags[rawTags.length - 1] || '').replace(/^en:/, '').replace(/-/g, ' ').trim();
+    if (lastTag) return lastTag.replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  const parts = String(rawCategories || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
+function mapOffProductToPos(barcode, p) {
+  if (!p || typeof p !== 'object') return null;
+  const rawName = p.product_name_en || p.product_name || p.generic_name || '';
+  const name = String(rawName).trim();
+  const brand = String(p.brands || '').split(',')[0].trim();
+  const category = mapOffCategoryToKirana(p.categories || '', p.categories_tags || []);
+  const subcategory = extractSubcategory(p.categories || '', p.categories_tags || []);
+  const { unit, weight } = parseWeightAndUnit(p.quantity, p.product_quantity, p.product_quantity_unit);
+  const packaging = String(p.packaging || '').trim();
+  const imageUrl = String(p.image_front_url || p.image_url || p.image_small_url || '').trim();
+
+  // Only set MRP if a genuine structured Indian numeric MRP tag/field exists; never fabricate it
+  const rawMrp = toOptNum(p.mrp);
+  const mrp = rawMrp !== null && rawMrp > 0 ? rawMrp : null;
+
+  return {
+    barcode: String(p.code || barcode).trim(),
+    name: name || (brand ? `${brand} ${weight}`.trim() : ''),
+    brand,
+    category,
+    subcategory,
+    unit,
+    weight,
+    packaging,
+    imageUrl,
+    mrp,
+    source: 'openfoodfacts'
+  };
+}
+
+async function lookupExternalOpenFoodFacts(db, barcode, shopId) {
+  const cached = await db.collection('external_barcode_cache').findOne(
+    { barcode },
+    { projection: { _id: 0 } }
+  );
+  if (cached && cached.product) {
+    return { found: true, source: 'openfoodfacts_cache', product: cached.product };
+  }
+  if (cached && cached.notFound) {
+    return { found: false, source: 'openfoodfacts_cache', error: 'Product not found in Open Food Facts database.' };
+  }
+
+  if (offInFlightLookups.has(barcode)) {
+    return offInFlightLookups.get(barcode);
+  }
+
+  const job = (async () => {
+    if (!checkExternalRateLimit(shopId)) {
+      const err = new Error('External product lookup rate limit reached. Please wait a moment and try again.');
+      err.statusCode = 429;
+      throw err;
+    }
+
+    const fields = [
+      'code', 'product_name', 'product_name_en', 'generic_name',
+      'brands', 'categories', 'categories_tags',
+      'quantity', 'product_quantity', 'product_quantity_unit',
+      'packaging', 'image_front_url', 'image_url', 'image_small_url'
+    ].join(',');
+    const url = `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(barcode)}.json?fields=${fields}`;
+
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'MartGPT-KiranaPOS/1.0 (https://github.com/martgpt)',
+        'Accept': 'application/json'
+      },
+      signal: AbortSignal.timeout(5500)
+    });
+
+    if (res.status === 429) {
+      const err = new Error('Open Food Facts rate limit exceeded. Please try again shortly.');
+      err.statusCode = 429;
+      throw err;
+    }
+    if (res.status === 404) {
+      await db.collection('external_barcode_cache').updateOne(
+        { barcode },
+        { $set: { barcode, notFound: true, cachedAt: new Date() } },
+        { upsert: true }
+      ).catch(() => {});
+      return { found: false, source: 'openfoodfacts', error: 'Product not found in Open Food Facts database.' };
+    }
+    if (!res.ok) {
+      const err = new Error(`Open Food Facts API returned HTTP ${res.status}`);
+      err.statusCode = 502;
+      throw err;
+    }
+
+    const data = await res.json();
+    if (!data || data.status === 0 || !data.product) {
+      await db.collection('external_barcode_cache').updateOne(
+        { barcode },
+        { $set: { barcode, notFound: true, cachedAt: new Date() } },
+        { upsert: true }
+      ).catch(() => {});
+      return { found: false, source: 'openfoodfacts', error: 'Product not found in Open Food Facts database.' };
+    }
+
+    const mapped = mapOffProductToPos(barcode, data.product);
+    if (!mapped || !mapped.name) {
+      return { found: false, source: 'openfoodfacts', error: 'Product metadata incomplete on Open Food Facts.' };
+    }
+
+    await db.collection('external_barcode_cache').updateOne(
+      { barcode },
+      { $set: { barcode, notFound: false, product: mapped, cachedAt: new Date() } },
+      { upsert: true }
+    ).catch(() => {});
+
+    return { found: true, source: 'openfoodfacts', product: mapped };
+  })();
+
+  offInFlightLookups.set(barcode, job);
+  try {
+    return await job;
+  } finally {
+    offInFlightLookups.delete(barcode);
+  }
+}
+
 // --- PUBLIC ROUTES (No Auth Required) ---
 router.get('/public/receipt/:id', async (req, res) => {
   try {
@@ -163,15 +372,133 @@ router.get('/products', async (req, res) => {
   }
 });
 
+router.get('/products/barcode-lookup/:barcode', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const barcode = normalizeBarcodeInput(req.params.barcode);
+    if (!barcode) {
+      return res.status(400).json({
+        found: false,
+        error: 'Invalid barcode format. Enter 4 to 32 alphanumeric/digit characters.'
+      });
+    }
+
+    // 1. Always search the shop's own local database first
+    const localMatch = pool.stripMongoId(
+      await db.collection('products').findOne({
+        shopId: req.user.shopId,
+        isDeleted: { $ne: 1 },
+        $or: [{ barcode }, { shortCode: barcode }, { sku: barcode }]
+      })
+    );
+
+    if (localMatch) {
+      return res.json({
+        found: true,
+        source: 'local_db',
+        isExistingInShop: true,
+        product: localMatch
+      });
+    }
+
+    // 2. Fallback to cached/live Open Food Facts API
+    const externalRes = await lookupExternalOpenFoodFacts(db, barcode, req.user.shopId);
+    if (!externalRes.found) {
+      return res.status(404).json({
+        found: false,
+        source: externalRes.source,
+        isExistingInShop: false,
+        error: externalRes.error || 'Product not found in external database.'
+      });
+    }
+
+    return res.json({
+      found: true,
+      source: externalRes.source,
+      isExistingInShop: false,
+      product: externalRes.product
+    });
+  } catch (err) {
+    const status = err.statusCode || (err.name === 'TimeoutError' || /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(err.message) ? 503 : 500);
+    return res.status(status).json({
+      found: false,
+      offlineOrTimeout: status === 503,
+      error: status === 503
+        ? 'External database unreachable or timed out. Continuing with offline/manual entry.'
+        : (err.message || 'Barcode lookup failed')
+    });
+  }
+});
+
+router.get('/products/external-search', async (req, res) => {
+  try {
+    const query = String(req.query.q || '').trim();
+    if (query.length < 2) {
+      return res.status(400).json({ items: [], error: 'Enter at least 2 characters to search.' });
+    }
+
+    const cacheKey = query.toLowerCase();
+    const cached = offSearchMemCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json({ items: cached.items, cached: true });
+    }
+
+    if (!checkExternalRateLimit(req.user.shopId)) {
+      return res.status(429).json({ items: [], error: 'Rate limit reached. Try again in a minute.' });
+    }
+
+    const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=12&lc=en&fields=code,product_name,product_name_en,generic_name,brands,categories,categories_tags,quantity,product_quantity,product_quantity_unit,packaging,image_front_url,image_url,image_small_url`;
+    const apiRes = await fetch(url, {
+      headers: {
+        'User-Agent': 'MartGPT-KiranaPOS/1.0 (https://github.com/martgpt)',
+        'Accept': 'application/json'
+      },
+      signal: AbortSignal.timeout(5500)
+    });
+
+    if (!apiRes.ok) {
+      return res.status(apiRes.status === 429 ? 429 : 502).json({
+        items: [],
+        error: `External catalog returned HTTP ${apiRes.status}`
+      });
+    }
+
+    const json = await apiRes.json();
+    const rawList = Array.isArray(json?.products) ? json.products : [];
+    const items = rawList
+      .map((p) => mapOffProductToPos(p.code || '', p))
+      .filter((item) => item && item.name && item.barcode);
+
+    offSearchMemCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, items });
+    return res.json({ items, cached: false });
+  } catch (err) {
+    const isOfflineOrTimeout = err.name === 'TimeoutError' || /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(err.message);
+    return res.status(isOfflineOrTimeout ? 503 : 500).json({
+      items: [],
+      offlineOrTimeout: isOfflineOrTimeout,
+      error: isOfflineOrTimeout
+        ? 'External search unavailable offline or timed out.'
+        : (err.message || 'External product search failed')
+    });
+  }
+});
+
 router.post('/products', async (req, res) => {
   try {
     const db = await pool.getDb();
     const {
-      id, name, category, brand, unit, purchasePrice, sellingPrice, mrp, gst,
+      id, name, category, subcategory, brand, unit, weight, packaging, source,
+      purchasePrice, sellingPrice, mrp, gst,
       stock, minStock, sku, barcode, imageUrl, shortCode, isLoose, expiryDate,
       variants, wholesalePrice, bulkMinQty, bulkPrice, rackLocation, reorderQty, maxStock
     } = req.body;
 
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Product name is required.' });
+    }
+
+    const cleanBarcode = barcode && String(barcode).trim() ? String(barcode).trim() : null;
     const productId = id || crypto.randomUUID();
     if (id) {
       const existingOwner = await db.collection('products').findOne(
@@ -183,13 +510,36 @@ router.post('/products', async (req, res) => {
       }
     }
 
+    // Prevent duplicate barcodes within the same shop (excluding soft-deleted items & same product ID)
+    if (cleanBarcode) {
+      const dupBarcode = await db.collection('products').findOne(
+        {
+          shopId: req.user.shopId,
+          barcode: cleanBarcode,
+          isDeleted: { $ne: 1 },
+          id: { $ne: productId }
+        },
+        { projection: { _id: 0, id: 1, name: 1, barcode: 1 } }
+      );
+      if (dupBarcode) {
+        return res.status(409).json({
+          error: `Duplicate barcode "${cleanBarcode}" already exists on "${dupBarcode.name}".`,
+          duplicateProduct: dupBarcode
+        });
+      }
+    }
+
     const doc = {
       id: productId,
       shopId: req.user.shopId,
-      name: name || '',
+      name: cleanName,
       category: category || '',
+      subcategory: subcategory ? String(subcategory).trim() : '',
       brand: brand || '',
       unit: unit || 'pcs',
+      weight: weight ? String(weight).trim() : '',
+      packaging: packaging ? String(packaging).trim() : '',
+      source: source ? String(source).trim() : 'manual',
       purchasePrice: Number(purchasePrice || 0),
       sellingPrice: Number(sellingPrice || 0),
       mrp: Number(mrp || 0),
@@ -197,7 +547,7 @@ router.post('/products', async (req, res) => {
       stock: Number(stock || 0),
       minStock: Number(minStock || 0),
       sku: sku || '',
-      barcode: barcode || null,
+      barcode: cleanBarcode,
       imageUrl: imageUrl || null,
       shortCode: shortCode || null,
       isLoose: Boolean(isLoose) ? 1 : 0,
@@ -227,6 +577,163 @@ router.post('/products', async (req, res) => {
   }
 });
 
+router.post('/products/bulk-import', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const { items, mode = 'skip_duplicates' } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'No product rows provided for import.' });
+    }
+    if (items.length > 1000) {
+      return res.status(400).json({ error: 'Batch size exceeds 1000 rows. Split into smaller batches.' });
+    }
+
+    const shopId = req.user.shopId;
+    const candidateBarcodes = Array.from(
+      new Set(
+        items
+          .map((r) => (r?.barcode ? String(r.barcode).trim() : ''))
+          .filter(Boolean)
+      )
+    );
+
+    const existingDocs = candidateBarcodes.length > 0
+      ? await db.collection('products')
+          .find(
+            { shopId, isDeleted: { $ne: 1 }, barcode: { $in: candidateBarcodes } },
+            { projection: { _id: 0 } }
+          )
+          .toArray()
+      : [];
+
+    const existingByBarcode = new Map();
+    for (const d of existingDocs) {
+      if (d.barcode) existingByBarcode.set(String(d.barcode).trim(), d);
+    }
+
+    const seenInBatch = new Set();
+    const bulkOps = [];
+    const skippedDuplicates = [];
+    const failedRows = [];
+    let insertedCount = 0;
+    let updatedCount = 0;
+    const nowIso = new Date().toISOString();
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const row = items[idx] || {};
+      const rowNum = row._rowNumber || idx + 1;
+      const cleanName = String(row.name || '').trim();
+      const sp = Number(row.sellingPrice);
+      const cleanBarcode = row.barcode ? String(row.barcode).trim() : '';
+
+      if (!cleanName) {
+        failedRows.push({ row: rowNum, name: '', barcode: cleanBarcode, reason: 'Missing Product Name' });
+        continue;
+      }
+      if (isNaN(sp) || sp < 0) {
+        failedRows.push({ row: rowNum, name: cleanName, barcode: cleanBarcode, reason: 'Invalid Selling Price' });
+        continue;
+      }
+      if (cleanBarcode && !/^[a-zA-Z0-9_-]{3,32}$/.test(cleanBarcode)) {
+        failedRows.push({ row: rowNum, name: cleanName, barcode: cleanBarcode, reason: 'Invalid Barcode format' });
+        continue;
+      }
+
+      if (cleanBarcode) {
+        if (seenInBatch.has(cleanBarcode)) {
+          skippedDuplicates.push({ row: rowNum, name: cleanName, barcode: cleanBarcode, reason: 'Duplicate barcode inside file' });
+          continue;
+        }
+        seenInBatch.add(cleanBarcode);
+
+        const existing = existingByBarcode.get(cleanBarcode);
+        if (existing) {
+          if (mode === 'merge_metadata') {
+            // Strictly preserve shop purchasePrice, sellingPrice, and stock; only enrich missing metadata
+            const patch = {};
+            if (!existing.brand && row.brand) patch.brand = String(row.brand).trim();
+            if (!existing.category && row.category) patch.category = String(row.category).trim();
+            if (!existing.subcategory && row.subcategory) patch.subcategory = String(row.subcategory).trim();
+            if (!existing.packaging && row.packaging) patch.packaging = String(row.packaging).trim();
+            if (!existing.weight && row.weight) patch.weight = String(row.weight).trim();
+            if (!existing.imageUrl && row.imageUrl) patch.imageUrl = String(row.imageUrl).trim();
+            if (!existing.expiryDate && row.expiryDate) patch.expiryDate = String(row.expiryDate).trim();
+            if (Object.keys(patch).length > 0) {
+              bulkOps.push({
+                updateOne: {
+                  filter: { id: existing.id, shopId },
+                  update: { $set: patch }
+                }
+              });
+              updatedCount++;
+            } else {
+              skippedDuplicates.push({ row: rowNum, name: cleanName, barcode: cleanBarcode, reason: `Already exists (${existing.name})` });
+            }
+          } else {
+            skippedDuplicates.push({ row: rowNum, name: cleanName, barcode: cleanBarcode, reason: `Already exists (${existing.name})` });
+          }
+          continue;
+        }
+      }
+
+      const prodId = row.id || crypto.randomUUID();
+      const doc = {
+        id: prodId,
+        shopId,
+        name: cleanName,
+        category: String(row.category || 'Other').trim(),
+        subcategory: String(row.subcategory || '').trim(),
+        brand: String(row.brand || '').trim(),
+        unit: String(row.unit || 'pcs').trim() || 'pcs',
+        weight: String(row.weight || '').trim(),
+        packaging: String(row.packaging || '').trim(),
+        source: String(row.source || 'bulk_import').trim(),
+        purchasePrice: Number(row.purchasePrice || 0) || 0,
+        sellingPrice: sp,
+        mrp: Number(row.mrp || 0) || 0,
+        gst: Number(row.gst || 0) || 0,
+        stock: Math.min(100000, Math.max(0, Number(row.stock || 0) || 0)),
+        minStock: Math.max(0, Number(row.minStock ?? 5) || 0),
+        sku: String(row.sku || '').trim(),
+        barcode: cleanBarcode || null,
+        imageUrl: row.imageUrl ? String(row.imageUrl).trim() : null,
+        shortCode: row.shortCode ? String(row.shortCode).trim() : null,
+        isLoose: Boolean(row.isLoose) ? 1 : 0,
+        expiryDate: row.expiryDate ? String(row.expiryDate).trim() : null,
+        variants: [],
+        wholesalePrice: toOptNum(row.wholesalePrice),
+        bulkMinQty: toOptNum(row.bulkMinQty),
+        bulkPrice: toOptNum(row.bulkPrice),
+        rackLocation: row.rackLocation ? String(row.rackLocation).trim() : null,
+        reorderQty: toOptNum(row.reorderQty),
+        maxStock: toOptNum(row.maxStock),
+        isDeleted: 0,
+        deletedAt: null,
+        createdAt: nowIso
+      };
+
+      bulkOps.push({ insertOne: { document: doc } });
+      insertedCount++;
+    }
+
+    if (bulkOps.length > 0) {
+      await db.collection('products').bulkWrite(bulkOps, { ordered: false });
+    }
+
+    res.json({
+      success: true,
+      totalReceived: items.length,
+      insertedCount,
+      updatedCount,
+      skippedDuplicates,
+      failedRows
+    });
+  } catch (error) {
+    console.error('Bulk Import Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.put('/products/:id', async (req, res) => {
   try {
     const db = await pool.getDb();
@@ -236,10 +743,33 @@ router.put('/products/:id', async (req, res) => {
     }
 
     const {
-      name, category, brand, unit, purchasePrice, sellingPrice, mrp, gst,
+      name, category, subcategory, brand, unit, weight, packaging, source,
+      purchasePrice, sellingPrice, mrp, gst,
       stock, minStock, sku, barcode, imageUrl, shortCode, isLoose, expiryDate,
       variants, wholesalePrice, bulkMinQty, bulkPrice, rackLocation, reorderQty, maxStock
     } = req.body;
+
+    const cleanBarcode = barcode !== undefined
+      ? (barcode && String(barcode).trim() ? String(barcode).trim() : null)
+      : existing.barcode;
+
+    if (cleanBarcode && cleanBarcode !== existing.barcode) {
+      const dupBarcode = await db.collection('products').findOne(
+        {
+          shopId: req.user.shopId,
+          barcode: cleanBarcode,
+          isDeleted: { $ne: 1 },
+          id: { $ne: req.params.id }
+        },
+        { projection: { _id: 0, id: 1, name: 1, barcode: 1 } }
+      );
+      if (dupBarcode) {
+        return res.status(409).json({
+          error: `Duplicate barcode "${cleanBarcode}" already exists on "${dupBarcode.name}".`,
+          duplicateProduct: dupBarcode
+        });
+      }
+    }
 
     const resolveOptNum = (incoming, prev) => {
       if (incoming === undefined) return prev ?? null;
@@ -251,8 +781,12 @@ router.put('/products/:id', async (req, res) => {
     const updates = {
       name: name !== undefined ? name : existing.name,
       category: category !== undefined ? category : existing.category,
+      subcategory: subcategory !== undefined ? String(subcategory || '').trim() : (existing.subcategory || ''),
       brand: brand !== undefined ? brand : existing.brand,
       unit: unit !== undefined ? unit : existing.unit,
+      weight: weight !== undefined ? String(weight || '').trim() : (existing.weight || ''),
+      packaging: packaging !== undefined ? String(packaging || '').trim() : (existing.packaging || ''),
+      source: source !== undefined ? String(source || '').trim() : (existing.source || 'manual'),
       purchasePrice: purchasePrice !== undefined ? Number(purchasePrice) : Number(existing.purchasePrice || 0),
       sellingPrice: sellingPrice !== undefined ? Number(sellingPrice) : Number(existing.sellingPrice || 0),
       mrp: mrp !== undefined ? Number(mrp) : Number(existing.mrp || 0),
@@ -260,7 +794,7 @@ router.put('/products/:id', async (req, res) => {
       stock: stock !== undefined ? Number(stock) : Number(existing.stock || 0),
       minStock: minStock !== undefined ? Number(minStock) : Number(existing.minStock || 0),
       sku: sku !== undefined ? sku : existing.sku,
-      barcode: barcode !== undefined ? barcode : existing.barcode,
+      barcode: cleanBarcode,
       imageUrl: imageUrl !== undefined ? imageUrl : existing.imageUrl,
       shortCode: shortCode !== undefined ? (shortCode || null) : (existing.shortCode || null),
       isLoose: isLoose !== undefined ? (Boolean(isLoose) ? 1 : 0) : (existing.isLoose ? 1 : 0),
@@ -283,6 +817,29 @@ router.put('/products/:id', async (req, res) => {
       { $set: updates }
     );
 
+    const changedFields = [];
+    if (updates.sellingPrice !== Number(existing.sellingPrice || 0)) {
+      changedFields.push(`Price ₹${existing.sellingPrice ?? 0} → ₹${updates.sellingPrice}`);
+    }
+    if (updates.purchasePrice !== Number(existing.purchasePrice || 0)) {
+      changedFields.push(`Cost ₹${existing.purchasePrice ?? 0} → ₹${updates.purchasePrice}`);
+    }
+    if (updates.stock !== Number(existing.stock || 0)) {
+      changedFields.push(`Stock ${existing.stock ?? 0} → ${updates.stock}`);
+    }
+    if (changedFields.length > 0 || updates.name !== existing.name) {
+      await recordAuditLog(db, req, {
+        action: 'product_update',
+        entityType: 'product',
+        entityId: req.params.id,
+        summary: `Updated "${updates.name}": ${changedFields.length > 0 ? changedFields.join(', ') : 'details edited'}`,
+        details: {
+          previous: { sellingPrice: existing.sellingPrice, purchasePrice: existing.purchasePrice, stock: existing.stock },
+          updated: { sellingPrice: updates.sellingPrice, purchasePrice: updates.purchasePrice, stock: updates.stock }
+        }
+      });
+    }
+
     res.json({ success: true });
   } catch (error) {
     console.error('Update Product Error:', error);
@@ -294,6 +851,10 @@ router.delete('/products/:id', async (req, res) => {
   try {
     const db = await pool.getDb();
     const { permanent } = req.query;
+    const existing = await db.collection('products').findOne(
+      { id: req.params.id, shopId: req.user.shopId },
+      { projection: { _id: 0, name: 1, barcode: 1, stock: 1 } }
+    );
     if (permanent === 'true') {
       await db.collection('products').deleteOne({ id: req.params.id, shopId: req.user.shopId });
     } else {
@@ -301,6 +862,14 @@ router.delete('/products/:id', async (req, res) => {
         { id: req.params.id, shopId: req.user.shopId },
         { $set: { isDeleted: 1, deletedAt: new Date().toISOString() } }
       );
+    }
+    if (existing) {
+      await recordAuditLog(db, req, {
+        action: permanent === 'true' ? 'product_permanent_delete' : 'product_delete',
+        entityType: 'product',
+        entityId: req.params.id,
+        summary: `${permanent === 'true' ? 'Permanently deleted' : 'Moved to Recycle Bin'} product "${existing.name}" (Stock: ${existing.stock ?? 0})`
+      });
     }
     res.json({ success: true });
   } catch (error) {
@@ -335,7 +904,7 @@ router.get('/customers', async (req, res) => {
 router.post('/customers', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const { id, name, phone, address, balance, aadharNumber, photoUrl, aadharPhotoUrl } = req.body;
+    const { id, name, phone, address, balance, creditLimit, aadharNumber, photoUrl, aadharPhotoUrl } = req.body;
     const customerId = id || crypto.randomUUID();
     if (id) {
       const existingOwner = await db.collection('customers').findOne(
@@ -357,6 +926,7 @@ router.post('/customers', async (req, res) => {
           phone: phone || '',
           address: address || '',
           balance: Number(balance || 0),
+          creditLimit: toOptNum(creditLimit),
           aadharNumber: aadharNumber || null,
           photoUrl: photoUrl || null,
           aadharPhotoUrl: aadharPhotoUrl || null,
@@ -384,7 +954,7 @@ router.put('/customers/:id', async (req, res) => {
     const existing = await db.collection('customers').findOne({ id: req.params.id, shopId: req.user.shopId });
     if (!existing) return res.status(404).json({ error: 'Customer not found' });
 
-    const { name, phone, address, balance, aadharNumber, photoUrl, aadharPhotoUrl } = req.body;
+    const { name, phone, address, balance, creditLimit, aadharNumber, photoUrl, aadharPhotoUrl } = req.body;
     await db.collection('customers').updateOne(
       { id: req.params.id, shopId: req.user.shopId },
       {
@@ -393,6 +963,7 @@ router.put('/customers/:id', async (req, res) => {
           phone: phone !== undefined ? phone : existing.phone,
           address: address !== undefined ? address : existing.address,
           balance: balance !== undefined ? Number(balance) : Number(existing.balance || 0),
+          creditLimit: creditLimit !== undefined ? toOptNum(creditLimit) : (existing.creditLimit ?? null),
           aadharNumber: aadharNumber !== undefined ? aadharNumber : existing.aadharNumber,
           photoUrl: photoUrl !== undefined ? photoUrl : existing.photoUrl,
           aadharPhotoUrl: aadharPhotoUrl !== undefined ? aadharPhotoUrl : existing.aadharPhotoUrl
@@ -478,6 +1049,10 @@ router.delete('/transactions/:id', async (req, res) => {
     const shopId = req.user.shopId;
     const { permanent } = req.query;
     const filter = { id: req.params.id, shopId };
+    const existing = await db.collection('transactions').findOne(
+      filter,
+      { projection: { _id: 0, totalAmount: 1, paymentMethod: 1 } }
+    );
 
     if (permanent === 'true') {
       await db.collection('transactions').deleteOne(filter);
@@ -486,6 +1061,14 @@ router.delete('/transactions/:id', async (req, res) => {
         filter,
         { $set: { isDeleted: 1, deletedAt: new Date().toISOString() } }
       );
+    }
+    if (existing) {
+      await recordAuditLog(db, req, {
+        action: permanent === 'true' ? 'bill_permanent_delete' : 'bill_delete',
+        entityType: 'transaction',
+        entityId: req.params.id,
+        summary: `${permanent === 'true' ? 'Permanently deleted' : 'Deleted'} bill #${String(req.params.id).slice(-6).toUpperCase()} (₹${Number(existing.totalAmount || 0).toFixed(2)}, ${existing.paymentMethod || 'cash'})`
+      });
     }
     res.json({ success: true });
   } catch (error) {
@@ -497,7 +1080,8 @@ router.post('/transactions', async (req, res) => {
   const {
     id, subtotal, taxAmount, discountAmount, totalAmount,
     paymentMethod, customerId, items, createdAt, splitAmounts,
-    cashTendered, changeReturn, newCustomer
+    cashTendered, changeReturn, newCustomer,
+    loyaltyPointsRedeemed, roundOffAmount
   } = req.body;
 
   try {
@@ -531,6 +1115,9 @@ router.post('/transactions', async (req, res) => {
       }
     }));
 
+    const requestedPtsRedeemed = Math.max(0, Math.floor(Number(loyaltyPointsRedeemed || 0)));
+    const loyaltyPointsEarned = Math.floor(numTotal / 100);
+
     const txDoc = {
       id: txId,
       shopId,
@@ -542,6 +1129,9 @@ router.post('/transactions', async (req, res) => {
       ...(splitAmounts ? { splitAmounts } : {}),
       ...(cashTendered !== undefined ? { cashTendered: Number(cashTendered) } : {}),
       ...(changeReturn !== undefined ? { changeReturn: Number(changeReturn) } : {}),
+      ...(requestedPtsRedeemed > 0 ? { loyaltyPointsRedeemed: requestedPtsRedeemed } : {}),
+      ...(loyaltyPointsEarned > 0 ? { loyaltyPointsEarned } : {}),
+      ...(roundOffAmount ? { roundOffAmount: Number(roundOffAmount) } : {}),
       customerId: customerId || null,
       items: parsedItems,
       createdAt: txCreatedAt,
@@ -549,7 +1139,6 @@ router.post('/transactions', async (req, res) => {
       deletedAt: null
     };
 
-    const loyaltyPointsEarned = Math.floor(numTotal / 100);
     let udharAmountToAdd = 0;
     if (paymentMethod === 'udhar') {
       udharAmountToAdd = numTotal;
@@ -568,6 +1157,7 @@ router.post('/transactions', async (req, res) => {
           phone: newCustomer.phone || '',
           address: newCustomer.address || '',
           balance: 0,
+          creditLimit: toOptNum(newCustomer.creditLimit),
           aadharNumber: newCustomer.aadharNumber || null,
           photoUrl: newCustomer.photoUrl || null,
           aadharPhotoUrl: newCustomer.aadharPhotoUrl || null,
@@ -583,6 +1173,17 @@ router.post('/transactions', async (req, res) => {
         custUpdate,
         session ? { upsert: true, session } : { upsert: true }
       );
+    };
+
+    const resolveLoyaltyDelta = async (db, session) => {
+      if (requestedPtsRedeemed <= 0) return loyaltyPointsEarned;
+      const custDoc = await db.collection('customers').findOne(
+        { id: customerId, shopId },
+        { projection: { _id: 0, loyaltyPoints: 1 }, ...(session ? { session } : {}) }
+      );
+      const availablePts = Math.max(0, Math.floor(Number(custDoc?.loyaltyPoints || 0)));
+      const actualRedeemed = Math.min(requestedPtsRedeemed, availablePts);
+      return loyaltyPointsEarned - actualRedeemed;
     };
 
     if (udharAmountToAdd > 0 && customerId) {
@@ -602,6 +1203,7 @@ router.post('/transactions', async (req, res) => {
           await db.collection('products').bulkWrite(stockBulkOps, { session, ordered: false });
         }
 
+        const netLoyaltyDelta = await resolveLoyaltyDelta(db, session);
         await db.collection('customers').updateOne(
           { id: customerId, shopId },
           {
@@ -609,7 +1211,7 @@ router.post('/transactions', async (req, res) => {
               balance: udharAmountToAdd,
               totalSpent: numTotal,
               visits: 1,
-              loyaltyPoints: loyaltyPointsEarned
+              loyaltyPoints: netLoyaltyDelta
             }
           },
           { session }
@@ -647,13 +1249,14 @@ router.post('/transactions', async (req, res) => {
       if (customerId) {
         followUps.push((async () => {
           await upsertNewCustomerOp(db);
+          const netLoyaltyDelta = await resolveLoyaltyDelta(db);
           await db.collection('customers').updateOne(
             { id: customerId, shopId },
             {
               $inc: {
                 totalSpent: numTotal,
                 visits: 1,
-                loyaltyPoints: loyaltyPointsEarned
+                loyaltyPoints: netLoyaltyDelta
               }
             }
           );
@@ -997,6 +1600,77 @@ router.get('/suppliers', async (req, res) => {
     res.json(rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/suppliers/payments', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const filter = { shopId: req.user.shopId };
+    if (req.query.supplierId) filter.supplierId = String(req.query.supplierId);
+    const rows = pool.stripMongoIds(
+      await db.collection('supplier_payments').find(filter).sort({ createdAt: -1 }).limit(300).toArray()
+    );
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/suppliers/payments', async (req, res) => {
+  const { supplierId, amount, paymentMethod, notes, paymentDate } = req.body || {};
+  const numAmt = Number(amount || 0);
+  if (!supplierId || isNaN(numAmt) || numAmt <= 0) {
+    return res.status(400).json({ error: 'Valid supplierId and positive amount are required.' });
+  }
+
+  try {
+    const paymentId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    let paymentDoc = null;
+
+    await pool.withTransaction(async (db, session) => {
+      const supplier = await db.collection('suppliers').findOne(
+        { id: supplierId, shopId: req.user.shopId },
+        { session }
+      );
+      if (!supplier) {
+        const err = new Error('Supplier not found');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      paymentDoc = {
+        id: paymentId,
+        shopId: req.user.shopId,
+        supplierId,
+        supplierName: supplier.name || '',
+        amount: numAmt,
+        paymentMethod: paymentMethod || 'Cash',
+        paymentDate: paymentDate || nowIso.slice(0, 10),
+        notes: String(notes || '').trim(),
+        createdAt: nowIso
+      };
+
+      await db.collection('supplier_payments').insertOne(paymentDoc, { session });
+      await db.collection('suppliers').updateOne(
+        { id: supplierId, shopId: req.user.shopId },
+        { $inc: { balance: -numAmt } },
+        { session }
+      );
+    });
+
+    const db = await pool.getDb();
+    await recordAuditLog(db, req, {
+      action: 'supplier_payment',
+      entityType: 'supplier',
+      entityId: supplierId,
+      summary: `Paid ₹${numAmt.toFixed(2)} via ${paymentMethod || 'Cash'} to supplier "${paymentDoc?.supplierName || supplierId}"`
+    });
+
+    res.json({ success: true, id: paymentId, payment: paymentDoc });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -1950,6 +2624,227 @@ router.post('/recycle-bin/empty', async (req, res) => {
       db.collection('customers').deleteMany(filter)
     ]);
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── FULL SHOP BACKUP & SAFE RESTORE (ALL COLLECTIONS) ────────────────────────
+router.get('/shop/backup', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const shopId = req.user.shopId;
+    const filter = { shopId };
+
+    const [
+      shopDoc,
+      products,
+      customers,
+      transactions,
+      udhar,
+      purchases,
+      suppliers,
+      expenses,
+      salesReturns,
+      staffMembers,
+      damagedGoods,
+      stockMovements,
+      cashClosings
+    ] = await Promise.all([
+      db.collection('shops').findOne({ shopId }, { projection: { _id: 0 } }),
+      db.collection('products').find({ shopId, isDeleted: { $ne: 1 } }, { projection: { _id: 0 } }).toArray(),
+      db.collection('customers').find({ shopId, isDeleted: { $ne: 1 } }, { projection: { _id: 0 } }).toArray(),
+      db.collection('transactions').find({ shopId, isDeleted: { $ne: 1 } }, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray(),
+      db.collection('udhar_transactions').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('purchases').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('suppliers').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('expenses').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('sales_returns').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('staff').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('damaged_goods').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('stock_movements').find(filter, { projection: { _id: 0 } }).toArray(),
+      db.collection('cash_counter_closings').find(filter, { projection: { _id: 0 } }).toArray()
+    ]);
+
+    res.json({
+      version: '2.0',
+      exportedAt: new Date().toISOString(),
+      shopId,
+      shopInfo: shopDoc || null,
+      counts: {
+        products: products.length,
+        customers: customers.length,
+        transactions: transactions.length,
+        udhar: udhar.length,
+        purchases: purchases.length,
+        suppliers: suppliers.length,
+        expenses: expenses.length,
+        salesReturns: salesReturns.length,
+        staffMembers: staffMembers.length,
+        damagedGoods: damagedGoods.length,
+        stockMovements: stockMovements.length,
+        cashClosings: cashClosings.length
+      },
+      data: {
+        products,
+        customers,
+        transactions,
+        udhar,
+        purchases,
+        suppliers,
+        expenses,
+        salesReturns,
+        staffMembers,
+        damagedGoods,
+        stockMovements,
+        cashClosings
+      }
+    });
+  } catch (err) {
+    console.error('Shop Backup Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/shop/restore', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const shopId = req.user.shopId;
+    const backup = req.body;
+    if (!backup || !backup.data || typeof backup.data !== 'object') {
+      return res.status(400).json({ error: 'Invalid backup payload.' });
+    }
+
+    const colMappings = [
+      { key: 'products', col: 'products' },
+      { key: 'customers', col: 'customers' },
+      { key: 'transactions', col: 'transactions' },
+      { key: 'udhar', col: 'udhar_transactions' },
+      { key: 'purchases', col: 'purchases' },
+      { key: 'suppliers', col: 'suppliers' },
+      { key: 'expenses', col: 'expenses' },
+      { key: 'salesReturns', col: 'sales_returns' },
+      { key: 'staffMembers', col: 'staff' },
+      { key: 'damagedGoods', col: 'damaged_goods' },
+      { key: 'stockMovements', col: 'stock_movements' },
+      { key: 'cashClosings', col: 'cash_counter_closings' }
+    ];
+
+    const restoredCounts = {};
+    for (const { key, col } of colMappings) {
+      const list = backup.data[key];
+      if (!Array.isArray(list) || list.length === 0) {
+        restoredCounts[key] = 0;
+        continue;
+      }
+
+      const ops = list
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => {
+          const docId = item.id || crypto.randomUUID();
+          const { _id, ...cleanItem } = item;
+          return {
+            updateOne: {
+              filter: { id: docId, shopId },
+              update: {
+                $setOnInsert: {
+                  ...cleanItem,
+                  id: docId,
+                  shopId
+                }
+              },
+              upsert: true
+            }
+          };
+        });
+
+      if (ops.length > 0) {
+        const result = await db.collection(col).bulkWrite(ops, { ordered: false });
+        restoredCounts[key] = Number(result.upsertedCount || 0);
+      } else {
+        restoredCounts[key] = 0;
+      }
+    }
+
+    res.json({ success: true, restoredCounts });
+  } catch (err) {
+    console.error('Shop Restore Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── DUPLICATE BARCODE MERGER ────────────────────────────────────────────────
+router.post('/products/merge-duplicates', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const shopId = req.user.shopId;
+    const { keepId, removeIds, combineStock = true } = req.body || {};
+
+    if (!keepId || !Array.isArray(removeIds) || removeIds.length === 0) {
+      return res.status(400).json({ error: 'keepId and non-empty removeIds are required.' });
+    }
+
+    const cleanRemoveIds = removeIds.filter((rid) => rid && rid !== keepId);
+    if (cleanRemoveIds.length === 0) {
+      return res.status(400).json({ error: 'No duplicate IDs to remove.' });
+    }
+
+    const [keepDoc, dupDocs] = await Promise.all([
+      db.collection('products').findOne({ id: keepId, shopId, isDeleted: { $ne: 1 } }),
+      db.collection('products').find({ id: { $in: cleanRemoveIds }, shopId, isDeleted: { $ne: 1 } }).toArray()
+    ]);
+
+    if (!keepDoc) {
+      return res.status(404).json({ error: 'Target product to keep was not found.' });
+    }
+
+    let finalStock = Math.min(100000, Math.max(0, Number(keepDoc.stock || 0)));
+    if (combineStock) {
+      for (const d of dupDocs) {
+        const s = Number(d.stock || 0);
+        if (s > 0 && s <= 100000) {
+          finalStock = Math.min(100000, finalStock + s);
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    await Promise.all([
+      db.collection('products').updateOne(
+        { id: keepId, shopId },
+        { $set: { stock: finalStock } }
+      ),
+      db.collection('products').updateMany(
+        { id: { $in: cleanRemoveIds }, shopId },
+        { $set: { isDeleted: 1, deletedAt: nowIso } }
+      )
+    ]);
+
+    res.json({
+      success: true,
+      keepId,
+      removedCount: dupDocs.length,
+      finalStock
+    });
+  } catch (err) {
+    console.error('Merge Duplicates Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── CASHIER ACTION AUDIT LOGS ──────────────────────────────────────────────
+router.get('/audit-logs', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const limit = Math.min(500, Math.max(10, Number(req.query.limit || 200)));
+    const filter = { shopId: req.user.shopId };
+    if (req.query.entityType && req.query.entityType !== 'all') {
+      filter.entityType = String(req.query.entityType);
+    }
+    const rows = pool.stripMongoIds(
+      await db.collection('audit_logs').find(filter).sort({ createdAt: -1 }).limit(limit).toArray()
+    );
+    res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

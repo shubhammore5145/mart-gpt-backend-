@@ -173,6 +173,13 @@ app.use((err, req, res, next) => {
   });
 });
 
+// Serve cached product images stored locally on disk
+const productImagesDir = path.join(process.env.MARTGPT_DATA_DIR || path.join(__dirname, 'data'), 'product_images');
+try {
+  require('fs').mkdirSync(productImagesDir, { recursive: true });
+} catch {}
+app.use('/product-images', express.static(productImagesDir, { maxAge: '30d' }));
+
 // Serve frontend in production
 app.use(express.static(path.join(__dirname, '../dist')));
 

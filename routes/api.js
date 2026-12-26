@@ -1,8 +1,17 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const pool = require('../db');
 const { requireAuth, isSuperAdminUser } = require('../middleware/auth');
+const localSqlite = require('../localSqlite');
+const {
+  SOURCE_REGISTRY,
+  lookupUniversalBarcode,
+  searchUniversalCatalog
+} = require('../lib/universalLookup');
 
 function toOptNum(val) {
   if (val === undefined || val === null || val === '') return null;
@@ -45,11 +54,16 @@ async function recordAuditLog(db, req, { action, entityType, entityId = null, su
   }
 }
 
-// ── External Open Food Facts Helpers, Normalization & Rate-Limit State ───────
-const offInFlightLookups = new Map();
-const offSearchMemCache = new Map(); // query -> { expiresAt, items }
-const offRateWindowMap = new Map(); // shopId -> { count, resetAt }
-const OFF_RATE_LIMIT_PER_MIN = 35;
+// Legacy OFF helpers now superseded by ../lib/universalLookup.js
+const TRUSTED_IMAGE_HOSTS = new Set([
+  'images.openfoodfacts.org',
+  'static.openfoodfacts.org',
+  'images.openbeautyfacts.org',
+  'images.openproductsfacts.org',
+  'images.openpetfoodfacts.org',
+  'api.ods.od.nih.gov',
+  'dsld.od.nih.gov'
+]);
 
 function normalizeBarcodeInput(raw) {
   const cleaned = String(raw || '').trim().replace(/\s+/g, '');
@@ -58,178 +72,44 @@ function normalizeBarcodeInput(raw) {
   return cleaned;
 }
 
-function checkExternalRateLimit(shopId) {
-  const now = Date.now();
-  const key = shopId || 'global';
-  let rec = offRateWindowMap.get(key);
-  if (!rec || now > rec.resetAt) {
-    rec = { count: 0, resetAt: now + 60 * 1000 };
-  }
-  rec.count += 1;
-  offRateWindowMap.set(key, rec);
-  return rec.count <= OFF_RATE_LIMIT_PER_MIN;
-}
-
-function mapOffCategoryToKirana(rawCategories = '', rawTags = []) {
-  const text = `${rawCategories} ${(Array.isArray(rawTags) ? rawTags.join(' ') : '')}`.toLowerCase();
-  if (/milk|dairy|butter|cheese|paneer|yogurt|curd|ghee/.test(text)) return 'Dairy';
-  if (/biscuit|cookie|snack|chip|crisp|namkeen|noodle|pasta|chocolate|candy|sweet/.test(text)) return 'Snacks';
-  if (/beverage|drink|juice|tea|coffee|soda|cola|water|milkshake/.test(text)) return 'Beverages';
-  if (/flour|atta|rice|dal|lentil|pulse|grain|cereal|wheat|sugar|salt|oats|poha/.test(text)) return 'Grains & Pulses';
-  if (/spice|masala|condiment|sauce|ketchup|pickle|chutney|herb|pepper|turmeric/.test(text)) return 'Spices';
-  if (/oil|sunflower|mustard oil|olive oil|cooking oil/.test(text)) return 'Edible Oils & Ghee';
-  if (/bread|bakery|cake|rusk|bun|pastry/.test(text)) return 'Bakery';
-  if (/soap|shampoo|toothpaste|tooth|cream|lotion|cosmetic|hygiene|personal care/.test(text)) return 'Personal Care';
-  if (/detergent|cleaner|wash|dish|cleaning|home care/.test(text)) return 'Home Care';
-  if (/baby|infant|diaper/.test(text)) return 'Baby Care';
-  if (/nut|almond|cashew|raisin|dry fruit/.test(text)) return 'Dry Fruits & Nuts';
-  if (/frozen|ice cream/.test(text)) return 'Frozen Food';
-  return 'Other';
-}
-
-function parseWeightAndUnit(quantityStr = '', prodQty, prodUnit) {
-  const qStr = String(quantityStr || '').trim();
-  const raw = `${qStr} ${prodQty || ''}${prodUnit || ''}`.toLowerCase();
-  let unit = 'pcs';
-  if (/\bkg\b|\bkilogram/.test(raw)) unit = 'kg';
-  else if (/\bgm\b|\bg\b|\bgram/.test(raw)) unit = 'gm';
-  else if (/\bltr\b|\bl\b|\blitre|\bliter/.test(raw)) unit = 'ltr';
-  else if (/\bml\b|\bmillilit/.test(raw)) unit = 'ml';
-  else if (/\bpkt\b|\bpack|\bsachet|\bpouch/.test(raw)) unit = 'pkt';
-  else if (/\bbox\b/.test(raw)) unit = 'box';
-
-  const weight = qStr || (prodQty ? `${prodQty}${prodUnit ? ' ' + prodUnit : ''}` : '');
-  return { unit, weight: weight.trim() };
-}
-
-function extractSubcategory(rawCategories = '', rawTags = []) {
-  if (Array.isArray(rawTags) && rawTags.length > 0) {
-    const lastTag = String(rawTags[rawTags.length - 1] || '').replace(/^en:/, '').replace(/-/g, ' ').trim();
-    if (lastTag) return lastTag.replace(/\b\w/g, (c) => c.toUpperCase());
-  }
-  const parts = String(rawCategories || '').split(',').map((s) => s.trim()).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : '';
-}
-
-function mapOffProductToPos(barcode, p) {
-  if (!p || typeof p !== 'object') return null;
-  const rawName = p.product_name_en || p.product_name || p.generic_name || '';
-  const name = String(rawName).trim();
-  const brand = String(p.brands || '').split(',')[0].trim();
-  const category = mapOffCategoryToKirana(p.categories || '', p.categories_tags || []);
-  const subcategory = extractSubcategory(p.categories || '', p.categories_tags || []);
-  const { unit, weight } = parseWeightAndUnit(p.quantity, p.product_quantity, p.product_quantity_unit);
-  const packaging = String(p.packaging || '').trim();
-  const imageUrl = String(p.image_front_url || p.image_url || p.image_small_url || '').trim();
-
-  // Only set MRP if a genuine structured Indian numeric MRP tag/field exists; never fabricate it
-  const rawMrp = toOptNum(p.mrp);
-  const mrp = rawMrp !== null && rawMrp > 0 ? rawMrp : null;
-
-  return {
-    barcode: String(p.code || barcode).trim(),
-    name: name || (brand ? `${brand} ${weight}`.trim() : ''),
-    brand,
-    category,
-    subcategory,
-    unit,
-    weight,
-    packaging,
-    imageUrl,
-    mrp,
-    source: 'openfoodfacts'
-  };
-}
-
-async function lookupExternalOpenFoodFacts(db, barcode, shopId) {
-  const cached = await db.collection('external_barcode_cache').findOne(
-    { barcode },
-    { projection: { _id: 0 } }
-  );
-  if (cached && cached.product) {
-    return { found: true, source: 'openfoodfacts_cache', product: cached.product };
-  }
-  if (cached && cached.notFound) {
-    return { found: false, source: 'openfoodfacts_cache', error: 'Product not found in Open Food Facts database.' };
-  }
-
-  if (offInFlightLookups.has(barcode)) {
-    return offInFlightLookups.get(barcode);
-  }
-
-  const job = (async () => {
-    if (!checkExternalRateLimit(shopId)) {
-      const err = new Error('External product lookup rate limit reached. Please wait a moment and try again.');
-      err.statusCode = 429;
-      throw err;
-    }
-
-    const fields = [
-      'code', 'product_name', 'product_name_en', 'generic_name',
-      'brands', 'categories', 'categories_tags',
-      'quantity', 'product_quantity', 'product_quantity_unit',
-      'packaging', 'image_front_url', 'image_url', 'image_small_url'
-    ].join(',');
-    const url = `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(barcode)}.json?fields=${fields}`;
-
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'MartGPT-KiranaPOS/1.0 (https://github.com/martgpt)',
-        'Accept': 'application/json'
-      },
-      signal: AbortSignal.timeout(5500)
-    });
-
-    if (res.status === 429) {
-      const err = new Error('Open Food Facts rate limit exceeded. Please try again shortly.');
-      err.statusCode = 429;
-      throw err;
-    }
-    if (res.status === 404) {
-      await db.collection('external_barcode_cache').updateOne(
-        { barcode },
-        { $set: { barcode, notFound: true, cachedAt: new Date() } },
-        { upsert: true }
-      ).catch(() => {});
-      return { found: false, source: 'openfoodfacts', error: 'Product not found in Open Food Facts database.' };
-    }
-    if (!res.ok) {
-      const err = new Error(`Open Food Facts API returned HTTP ${res.status}`);
-      err.statusCode = 502;
-      throw err;
-    }
-
-    const data = await res.json();
-    if (!data || data.status === 0 || !data.product) {
-      await db.collection('external_barcode_cache').updateOne(
-        { barcode },
-        { $set: { barcode, notFound: true, cachedAt: new Date() } },
-        { upsert: true }
-      ).catch(() => {});
-      return { found: false, source: 'openfoodfacts', error: 'Product not found in Open Food Facts database.' };
-    }
-
-    const mapped = mapOffProductToPos(barcode, data.product);
-    if (!mapped || !mapped.name) {
-      return { found: false, source: 'openfoodfacts', error: 'Product metadata incomplete on Open Food Facts.' };
-    }
-
-    await db.collection('external_barcode_cache').updateOne(
-      { barcode },
-      { $set: { barcode, notFound: false, product: mapped, cachedAt: new Date() } },
-      { upsert: true }
-    ).catch(() => {});
-
-    return { found: true, source: 'openfoodfacts', product: mapped };
-  })();
-
-  offInFlightLookups.set(barcode, job);
+async function recordProductHistory(db, shopId, productId, action, summary, source = 'manual') {
   try {
-    return await job;
-  } finally {
-    offInFlightLookups.delete(barcode);
-  }
+    await db.collection('product_history').insertOne({
+      id: crypto.randomUUID(),
+      shopId,
+      productId: String(productId),
+      action,
+      source,
+      summary,
+      createdAt: new Date().toISOString()
+    });
+  } catch {}
+}
+
+async function upsertProductBatchIfPresent(db, shopId, doc) {
+  try {
+    if (!doc?.batchNumber && !doc?.expiryDate) return;
+    if (!doc?.batchNumber) return;
+    await db.collection('product_batches').updateOne(
+      { shopId, productId: doc.id, batchNumber: String(doc.batchNumber) },
+      {
+        $set: {
+          shopId,
+          productId: doc.id,
+          batchNumber: String(doc.batchNumber),
+          mfgDate: doc.mfgDate || null,
+          expiryDate: doc.expiryDate || null,
+          qty: Number(doc.stock || 0),
+          purchasePrice: Number(doc.purchasePrice || 0)
+        },
+        $setOnInsert: {
+          id: crypto.randomUUID(),
+          createdAt: new Date().toISOString()
+        }
+      },
+      { upsert: true }
+    );
+  } catch {}
 }
 
 // --- PUBLIC ROUTES (No Auth Required) ---
@@ -372,6 +252,190 @@ router.get('/products', async (req, res) => {
   }
 });
 
+router.get('/products/sources-status', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const cacheCount = await db.collection('external_barcode_cache').countDocuments({ notFound: { $ne: true } });
+    const sqliteStats = localSqlite.getSqliteStats();
+    res.json({
+      sources: SOURCE_REGISTRY,
+      externalCacheCount: cacheCount,
+      sqlite: sqliteStats
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/products/cache-image', async (req, res) => {
+  try {
+    const { imageUrl } = req.body || {};
+    if (!imageUrl || typeof imageUrl !== 'string') {
+      return res.status(400).json({ error: 'imageUrl is required.' });
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(imageUrl);
+    } catch {
+      return res.status(400).json({ error: 'Invalid image URL.' });
+    }
+    if (parsedUrl.protocol !== 'https:' || !TRUSTED_IMAGE_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
+      return res.status(403).json({ error: 'Image host is not in the trusted external product catalog CDN list.' });
+    }
+
+    const imgRes = await fetch(parsedUrl.toString(), {
+      headers: { 'User-Agent': 'MartGPT-KiranaPOS/1.0' },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!imgRes.ok) {
+      return res.status(502).json({ error: `Remote image download returned HTTP ${imgRes.status}` });
+    }
+    const contentType = String(imgRes.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      return res.status(400).json({ error: 'Remote URL did not return an image.' });
+    }
+
+    const arrayBuf = await imgRes.arrayBuffer();
+    if (arrayBuf.byteLength > 2 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Image exceeds 2 MB limit.' });
+    }
+
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+    const hash = crypto.createHash('sha256').update(parsedUrl.toString()).digest('hex').slice(0, 24);
+    const filename = `${hash}.${ext}`;
+    const imagesDir = path.join(process.env.MARTGPT_DATA_DIR || path.join(__dirname, '..', 'data'), 'product_images');
+    fs.mkdirSync(imagesDir, { recursive: true });
+    fs.writeFileSync(path.join(imagesDir, filename), Buffer.from(arrayBuf));
+
+    res.json({ success: true, localUrl: `/product-images/${filename}`, remoteUrl: parsedUrl.toString() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/products/sqlite-backup', async (req, res) => {
+  try {
+    const outPath = localSqlite.createSqliteBackup();
+    if (!outPath) {
+      return res.status(503).json({ error: 'Local SQLite runtime is not available on this host.' });
+    }
+    const stat = fs.statSync(outPath);
+    res.json({
+      success: true,
+      backupFile: path.basename(outPath),
+      sizeBytes: stat.size,
+      createdAt: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/products/import-sqlite', async (req, res) => {
+  let tmpPath = null;
+  try {
+    const { base64Db, useServerSqlite = false } = req.body || {};
+    let sourcePath;
+    if (useServerSqlite) {
+      sourcePath = localSqlite.getSqlitePath();
+      if (!fs.existsSync(sourcePath)) {
+        return res.status(404).json({ error: 'Local kirana.db file was not found on server.' });
+      }
+    } else {
+      if (!base64Db || typeof base64Db !== 'string') {
+        return res.status(400).json({ error: 'Upload a .db/.sqlite file or choose server kirana.db.' });
+      }
+      const cleanB64 = base64Db.replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(cleanB64, 'base64');
+      if (buf.length > 25 * 1024 * 1024) {
+        return res.status(413).json({ error: 'SQLite file exceeds 25 MB limit.' });
+      }
+      tmpPath = path.join(os.tmpdir(), `martgpt_import_${crypto.randomUUID()}.db`);
+      fs.writeFileSync(tmpPath, buf);
+      sourcePath = tmpPath;
+    }
+
+    const items = localSqlite.readProductsFromSqliteFile(sourcePath, req.user.shopId);
+    res.json({ success: true, count: items.length, items });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  } finally {
+    if (tmpPath && fs.existsSync(tmpPath)) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
+  }
+});
+
+router.get('/categories', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const rows = pool.stripMongoIds(
+      await db.collection('categories_master').find({ shopId: req.user.shopId }).sort({ name: 1 }).toArray()
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/categories', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const cleanName = String(req.body?.name || '').trim();
+    if (!cleanName) return res.status(400).json({ error: 'Category name is required.' });
+    const subs = Array.isArray(req.body?.subcategories)
+      ? req.body.subcategories.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const catId = req.body?.id || crypto.randomUUID();
+    const existing = await db.collection('categories_master').findOne({
+      shopId: req.user.shopId,
+      name: { $regex: new RegExp(`^${pool.escapeRegex(cleanName)}$`, 'i') }
+    });
+    if (existing) {
+      const mergedSubs = Array.from(new Set([...(existing.subcategories || []), ...subs]));
+      await db.collection('categories_master').updateOne(
+        { id: existing.id, shopId: req.user.shopId },
+        { $set: { name: cleanName, subcategories: mergedSubs } }
+      );
+      return res.json({ success: true, id: existing.id, merged: true });
+    }
+    await db.collection('categories_master').insertOne({
+      id: catId,
+      shopId: req.user.shopId,
+      name: cleanName,
+      subcategories: subs,
+      isCustom: true,
+      createdAt: new Date().toISOString()
+    });
+    res.json({ success: true, id: catId });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/categories/:id', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    await db.collection('categories_master').deleteOne({ id: req.params.id, shopId: req.user.shopId });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/products/:id/history', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const [history, batches] = await Promise.all([
+      db.collection('product_history').find({ shopId: req.user.shopId, productId: req.params.id }).sort({ createdAt: -1 }).limit(50).toArray(),
+      db.collection('product_batches').find({ shopId: req.user.shopId, productId: req.params.id }).sort({ expiryDate: 1 }).toArray()
+    ]);
+    res.json({ history: pool.stripMongoIds(history), batches: pool.stripMongoIds(batches) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get('/products/barcode-lookup/:barcode', async (req, res) => {
   try {
     const db = await pool.getDb();
@@ -401,20 +465,22 @@ router.get('/products/barcode-lookup/:barcode', async (req, res) => {
       });
     }
 
-    // 2. Fallback to cached/live Open Food Facts API
-    const externalRes = await lookupExternalOpenFoodFacts(db, barcode, req.user.shopId);
+    // 2. Unified multi-source lookup (Food, Beauty, Products, Pet, NIH DSLD Gym Supplements, optional GS1)
+    const categoryHint = String(req.query.category || '').trim();
+    const externalRes = await lookupUniversalBarcode(db, barcode, req.user.shopId, categoryHint);
     if (!externalRes.found) {
       return res.status(404).json({
         found: false,
         source: externalRes.source,
         isExistingInShop: false,
-        error: externalRes.error || 'Product not found in external database.'
+        error: externalRes.error || 'Product not found in external databases.'
       });
     }
 
     return res.json({
       found: true,
       source: externalRes.source,
+      cached: Boolean(externalRes.cached),
       isExistingInShop: false,
       product: externalRes.product
     });
@@ -424,7 +490,7 @@ router.get('/products/barcode-lookup/:barcode', async (req, res) => {
       found: false,
       offlineOrTimeout: status === 503,
       error: status === 503
-        ? 'External database unreachable or timed out. Continuing with offline/manual entry.'
+        ? 'External databases unreachable or timed out. Continuing with offline/manual entry.'
         : (err.message || 'Barcode lookup failed')
     });
   }
@@ -433,44 +499,13 @@ router.get('/products/barcode-lookup/:barcode', async (req, res) => {
 router.get('/products/external-search', async (req, res) => {
   try {
     const query = String(req.query.q || '').trim();
+    const scope = String(req.query.scope || 'all').trim().toLowerCase();
     if (query.length < 2) {
       return res.status(400).json({ items: [], error: 'Enter at least 2 characters to search.' });
     }
 
-    const cacheKey = query.toLowerCase();
-    const cached = offSearchMemCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return res.json({ items: cached.items, cached: true });
-    }
-
-    if (!checkExternalRateLimit(req.user.shopId)) {
-      return res.status(429).json({ items: [], error: 'Rate limit reached. Try again in a minute.' });
-    }
-
-    const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=12&lc=en&fields=code,product_name,product_name_en,generic_name,brands,categories,categories_tags,quantity,product_quantity,product_quantity_unit,packaging,image_front_url,image_url,image_small_url`;
-    const apiRes = await fetch(url, {
-      headers: {
-        'User-Agent': 'MartGPT-KiranaPOS/1.0 (https://github.com/martgpt)',
-        'Accept': 'application/json'
-      },
-      signal: AbortSignal.timeout(5500)
-    });
-
-    if (!apiRes.ok) {
-      return res.status(apiRes.status === 429 ? 429 : 502).json({
-        items: [],
-        error: `External catalog returned HTTP ${apiRes.status}`
-      });
-    }
-
-    const json = await apiRes.json();
-    const rawList = Array.isArray(json?.products) ? json.products : [];
-    const items = rawList
-      .map((p) => mapOffProductToPos(p.code || '', p))
-      .filter((item) => item && item.name && item.barcode);
-
-    offSearchMemCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60 * 1000, items });
-    return res.json({ items, cached: false });
+    const result = await searchUniversalCatalog(query, req.user.shopId, scope);
+    return res.json(result);
   } catch (err) {
     const isOfflineOrTimeout = err.name === 'TimeoutError' || /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(err.message);
     return res.status(isOfflineOrTimeout ? 503 : 500).json({
@@ -487,9 +522,11 @@ router.post('/products', async (req, res) => {
   try {
     const db = await pool.getDb();
     const {
-      id, name, category, subcategory, brand, unit, weight, packaging, source,
-      purchasePrice, sellingPrice, mrp, gst,
-      stock, minStock, sku, barcode, imageUrl, shortCode, isLoose, expiryDate,
+      id, name, category, subcategory, brand, manufacturer, description,
+      unit, weight, packaging, size, source, sourceAttribution, isVerified,
+      purchasePrice, sellingPrice, mrp, discount, gst, hsnCode,
+      stock, minStock, sku, barcode, imageUrl, shortCode, isLoose,
+      supplierId, supplierName, batchNumber, mfgDate, expiryDate, status,
       variants, wholesalePrice, bulkMinQty, bulkPrice, rackLocation, reorderQty, maxStock
     } = req.body;
 
@@ -529,6 +566,7 @@ router.post('/products', async (req, res) => {
       }
     }
 
+    const nowIso = new Date().toISOString();
     const doc = {
       id: productId,
       shopId: req.user.shopId,
@@ -536,14 +574,21 @@ router.post('/products', async (req, res) => {
       category: category || '',
       subcategory: subcategory ? String(subcategory).trim() : '',
       brand: brand || '',
+      manufacturer: manufacturer ? String(manufacturer).trim() : '',
+      description: description ? String(description).trim() : '',
       unit: unit || 'pcs',
       weight: weight ? String(weight).trim() : '',
       packaging: packaging ? String(packaging).trim() : '',
+      size: size ? String(size).trim() : '',
       source: source ? String(source).trim() : 'manual',
+      sourceAttribution: sourceAttribution ? String(sourceAttribution).trim() : '',
+      isVerified: Boolean(isVerified),
       purchasePrice: Number(purchasePrice || 0),
       sellingPrice: Number(sellingPrice || 0),
       mrp: Number(mrp || 0),
+      discount: Number(discount || 0),
       gst: Number(gst || 0),
+      hsnCode: hsnCode ? String(hsnCode).trim() : '',
       stock: Number(stock || 0),
       minStock: Number(minStock || 0),
       sku: sku || '',
@@ -551,7 +596,12 @@ router.post('/products', async (req, res) => {
       imageUrl: imageUrl || null,
       shortCode: shortCode || null,
       isLoose: Boolean(isLoose) ? 1 : 0,
+      supplierId: supplierId || null,
+      supplierName: supplierName ? String(supplierName).trim() : null,
+      batchNumber: batchNumber ? String(batchNumber).trim() : null,
+      mfgDate: mfgDate || null,
       expiryDate: expiryDate || null,
+      status: status || 'active',
       variants: Array.isArray(variants) ? variants : parseJsonSafe(variants, []),
       wholesalePrice: toOptNum(wholesalePrice),
       bulkMinQty: toOptNum(bulkMinQty),
@@ -561,7 +611,8 @@ router.post('/products', async (req, res) => {
       maxStock: toOptNum(maxStock),
       isDeleted: 0,
       deletedAt: null,
-      createdAt: req.body.createdAt || new Date().toISOString()
+      updatedAt: nowIso,
+      createdAt: req.body.createdAt || nowIso
     };
 
     await db.collection('products').updateOne(
@@ -569,6 +620,11 @@ router.post('/products', async (req, res) => {
       { $set: doc },
       { upsert: true }
     );
+    localSqlite.syncProductToSqlite(doc);
+    await Promise.all([
+      upsertProductBatchIfPresent(db, req.user.shopId, doc),
+      recordProductHistory(db, req.user.shopId, productId, 'created', `Created "${cleanName}" (Price ₹${doc.sellingPrice}, Stock ${doc.stock})`, doc.source)
+    ]);
 
     res.json({ success: true, id: productId });
   } catch (error) {
@@ -652,13 +708,18 @@ router.post('/products/bulk-import', async (req, res) => {
             // Strictly preserve shop purchasePrice, sellingPrice, and stock; only enrich missing metadata
             const patch = {};
             if (!existing.brand && row.brand) patch.brand = String(row.brand).trim();
+            if (!existing.manufacturer && row.manufacturer) patch.manufacturer = String(row.manufacturer).trim();
             if (!existing.category && row.category) patch.category = String(row.category).trim();
             if (!existing.subcategory && row.subcategory) patch.subcategory = String(row.subcategory).trim();
+            if (!existing.description && row.description) patch.description = String(row.description).trim();
             if (!existing.packaging && row.packaging) patch.packaging = String(row.packaging).trim();
             if (!existing.weight && row.weight) patch.weight = String(row.weight).trim();
+            if (!existing.size && row.size) patch.size = String(row.size).trim();
+            if (!existing.hsnCode && row.hsnCode) patch.hsnCode = String(row.hsnCode).trim();
             if (!existing.imageUrl && row.imageUrl) patch.imageUrl = String(row.imageUrl).trim();
             if (!existing.expiryDate && row.expiryDate) patch.expiryDate = String(row.expiryDate).trim();
             if (Object.keys(patch).length > 0) {
+              patch.updatedAt = nowIso;
               bulkOps.push({
                 updateOne: {
                   filter: { id: existing.id, shopId },
@@ -681,17 +742,24 @@ router.post('/products/bulk-import', async (req, res) => {
         id: prodId,
         shopId,
         name: cleanName,
-        category: String(row.category || 'Other').trim(),
+        category: String(row.category || 'Other Retail Products').trim(),
         subcategory: String(row.subcategory || '').trim(),
         brand: String(row.brand || '').trim(),
+        manufacturer: String(row.manufacturer || '').trim(),
+        description: String(row.description || '').trim(),
         unit: String(row.unit || 'pcs').trim() || 'pcs',
         weight: String(row.weight || '').trim(),
         packaging: String(row.packaging || '').trim(),
+        size: String(row.size || '').trim(),
         source: String(row.source || 'bulk_import').trim(),
+        sourceAttribution: String(row.sourceAttribution || '').trim(),
+        isVerified: Boolean(row.isVerified),
         purchasePrice: Number(row.purchasePrice || 0) || 0,
         sellingPrice: sp,
         mrp: Number(row.mrp || 0) || 0,
+        discount: Number(row.discount || 0) || 0,
         gst: Number(row.gst || 0) || 0,
+        hsnCode: String(row.hsnCode || '').trim(),
         stock: Math.min(100000, Math.max(0, Number(row.stock || 0) || 0)),
         minStock: Math.max(0, Number(row.minStock ?? 5) || 0),
         sku: String(row.sku || '').trim(),
@@ -699,7 +767,12 @@ router.post('/products/bulk-import', async (req, res) => {
         imageUrl: row.imageUrl ? String(row.imageUrl).trim() : null,
         shortCode: row.shortCode ? String(row.shortCode).trim() : null,
         isLoose: Boolean(row.isLoose) ? 1 : 0,
+        supplierId: row.supplierId || null,
+        supplierName: row.supplierName ? String(row.supplierName).trim() : null,
+        batchNumber: row.batchNumber ? String(row.batchNumber).trim() : null,
+        mfgDate: row.mfgDate ? String(row.mfgDate).trim() : null,
         expiryDate: row.expiryDate ? String(row.expiryDate).trim() : null,
+        status: String(row.status || 'active'),
         variants: [],
         wholesalePrice: toOptNum(row.wholesalePrice),
         bulkMinQty: toOptNum(row.bulkMinQty),
@@ -709,6 +782,7 @@ router.post('/products/bulk-import', async (req, res) => {
         maxStock: toOptNum(row.maxStock),
         isDeleted: 0,
         deletedAt: null,
+        updatedAt: nowIso,
         createdAt: nowIso
       };
 
@@ -718,6 +792,10 @@ router.post('/products/bulk-import', async (req, res) => {
 
     if (bulkOps.length > 0) {
       await db.collection('products').bulkWrite(bulkOps, { ordered: false });
+      const insertedDocs = bulkOps.filter((op) => op.insertOne?.document).map((op) => op.insertOne.document);
+      if (insertedDocs.length > 0) {
+        localSqlite.bulkSyncProductsToSqlite(insertedDocs);
+      }
     }
 
     res.json({
@@ -743,9 +821,11 @@ router.put('/products/:id', async (req, res) => {
     }
 
     const {
-      name, category, subcategory, brand, unit, weight, packaging, source,
-      purchasePrice, sellingPrice, mrp, gst,
-      stock, minStock, sku, barcode, imageUrl, shortCode, isLoose, expiryDate,
+      name, category, subcategory, brand, manufacturer, description,
+      unit, weight, packaging, size, source, sourceAttribution, isVerified,
+      purchasePrice, sellingPrice, mrp, discount, gst, hsnCode,
+      stock, minStock, sku, barcode, imageUrl, shortCode, isLoose,
+      supplierId, supplierName, batchNumber, mfgDate, expiryDate, status,
       variants, wholesalePrice, bulkMinQty, bulkPrice, rackLocation, reorderQty, maxStock
     } = req.body;
 
@@ -783,14 +863,21 @@ router.put('/products/:id', async (req, res) => {
       category: category !== undefined ? category : existing.category,
       subcategory: subcategory !== undefined ? String(subcategory || '').trim() : (existing.subcategory || ''),
       brand: brand !== undefined ? brand : existing.brand,
+      manufacturer: manufacturer !== undefined ? String(manufacturer || '').trim() : (existing.manufacturer || ''),
+      description: description !== undefined ? String(description || '').trim() : (existing.description || ''),
       unit: unit !== undefined ? unit : existing.unit,
       weight: weight !== undefined ? String(weight || '').trim() : (existing.weight || ''),
       packaging: packaging !== undefined ? String(packaging || '').trim() : (existing.packaging || ''),
+      size: size !== undefined ? String(size || '').trim() : (existing.size || ''),
       source: source !== undefined ? String(source || '').trim() : (existing.source || 'manual'),
+      sourceAttribution: sourceAttribution !== undefined ? String(sourceAttribution || '').trim() : (existing.sourceAttribution || ''),
+      isVerified: isVerified !== undefined ? Boolean(isVerified) : Boolean(existing.isVerified),
       purchasePrice: purchasePrice !== undefined ? Number(purchasePrice) : Number(existing.purchasePrice || 0),
       sellingPrice: sellingPrice !== undefined ? Number(sellingPrice) : Number(existing.sellingPrice || 0),
       mrp: mrp !== undefined ? Number(mrp) : Number(existing.mrp || 0),
+      discount: discount !== undefined ? Number(discount) : Number(existing.discount || 0),
       gst: gst !== undefined ? Number(gst) : Number(existing.gst || 0),
+      hsnCode: hsnCode !== undefined ? String(hsnCode || '').trim() : (existing.hsnCode || ''),
       stock: stock !== undefined ? Number(stock) : Number(existing.stock || 0),
       minStock: minStock !== undefined ? Number(minStock) : Number(existing.minStock || 0),
       sku: sku !== undefined ? sku : existing.sku,
@@ -798,7 +885,12 @@ router.put('/products/:id', async (req, res) => {
       imageUrl: imageUrl !== undefined ? imageUrl : existing.imageUrl,
       shortCode: shortCode !== undefined ? (shortCode || null) : (existing.shortCode || null),
       isLoose: isLoose !== undefined ? (Boolean(isLoose) ? 1 : 0) : (existing.isLoose ? 1 : 0),
+      supplierId: supplierId !== undefined ? (supplierId || null) : (existing.supplierId || null),
+      supplierName: supplierName !== undefined ? (supplierName ? String(supplierName).trim() : null) : (existing.supplierName || null),
+      batchNumber: batchNumber !== undefined ? (batchNumber ? String(batchNumber).trim() : null) : (existing.batchNumber || null),
+      mfgDate: mfgDate !== undefined ? (mfgDate || null) : (existing.mfgDate || null),
       expiryDate: expiryDate !== undefined ? (expiryDate || null) : (existing.expiryDate || null),
+      status: status !== undefined ? String(status || 'active') : (existing.status || 'active'),
       variants: variants !== undefined
         ? (Array.isArray(variants) ? variants : parseJsonSafe(variants, []))
         : (existing.variants || []),
@@ -809,13 +901,16 @@ router.put('/products/:id', async (req, res) => {
         ? (rackLocation && String(rackLocation).trim() ? String(rackLocation).trim() : null)
         : (existing.rackLocation ?? null),
       reorderQty: resolveOptNum(reorderQty, existing.reorderQty),
-      maxStock: resolveOptNum(maxStock, existing.maxStock)
+      maxStock: resolveOptNum(maxStock, existing.maxStock),
+      updatedAt: new Date().toISOString()
     };
 
     await db.collection('products').updateOne(
       { id: req.params.id, shopId: req.user.shopId },
       { $set: updates }
     );
+    localSqlite.syncProductToSqlite({ ...existing, ...updates, id: req.params.id, shopId: req.user.shopId });
+    await upsertProductBatchIfPresent(db, req.user.shopId, { ...existing, ...updates, id: req.params.id });
 
     const changedFields = [];
     if (updates.sellingPrice !== Number(existing.sellingPrice || 0)) {
@@ -828,16 +923,20 @@ router.put('/products/:id', async (req, res) => {
       changedFields.push(`Stock ${existing.stock ?? 0} → ${updates.stock}`);
     }
     if (changedFields.length > 0 || updates.name !== existing.name) {
-      await recordAuditLog(db, req, {
-        action: 'product_update',
-        entityType: 'product',
-        entityId: req.params.id,
-        summary: `Updated "${updates.name}": ${changedFields.length > 0 ? changedFields.join(', ') : 'details edited'}`,
-        details: {
-          previous: { sellingPrice: existing.sellingPrice, purchasePrice: existing.purchasePrice, stock: existing.stock },
-          updated: { sellingPrice: updates.sellingPrice, purchasePrice: updates.purchasePrice, stock: updates.stock }
-        }
-      });
+      const summary = `Updated "${updates.name}": ${changedFields.length > 0 ? changedFields.join(', ') : 'details edited'}`;
+      await Promise.all([
+        recordProductHistory(db, req.user.shopId, req.params.id, 'updated', summary, updates.source),
+        recordAuditLog(db, req, {
+          action: 'product_update',
+          entityType: 'product',
+          entityId: req.params.id,
+          summary,
+          details: {
+            previous: { sellingPrice: existing.sellingPrice, purchasePrice: existing.purchasePrice, stock: existing.stock },
+            updated: { sellingPrice: updates.sellingPrice, purchasePrice: updates.purchasePrice, stock: updates.stock }
+          }
+        })
+      ]);
     }
 
     res.json({ success: true });

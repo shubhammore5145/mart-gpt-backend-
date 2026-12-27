@@ -106,21 +106,23 @@ router.post('/signup', async (req, res) => {
   }
 });
 
-// 2. Login
+// 2. Login (Supports Email OR Staff Login ID)
 router.post('/login', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const { email, password } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
+    const { email, loginId, password } = req.body;
+    const rawIdentifier = String(loginId || email || '').trim().toLowerCase();
+    if (!rawIdentifier || !password) {
+      return res.status(400).json({ error: 'Login ID / Email and password are required.' });
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const emailRegex = new RegExp(`^${pool.escapeRegex(cleanEmail)}$`, 'i');
-    const userDoc = await db.collection('users').findOne({ email: { $regex: emailRegex } });
+    const idRegex = new RegExp(`^${pool.escapeRegex(rawIdentifier)}$`, 'i');
+    const userDoc = await db.collection('users').findOne({
+      $or: [{ loginId: { $regex: idRegex } }, { email: { $regex: idRegex } }]
+    });
 
     if (!userDoc) {
-      return res.status(400).json({ error: 'No user registered with this email. Please sign up first.' });
+      return res.status(400).json({ error: 'Invalid Login ID / Email or account not found.' });
     }
 
     if (!userDoc.password) {
@@ -137,6 +139,8 @@ router.post('/login', async (req, res) => {
     const user = pool.stripMongoId(userDoc);
     delete user.password;
     user.permissions = normalizePermissions(user.permissions);
+    user.permissionsConfigured = Boolean(user.permissionsConfigured);
+    user.loginId = user.loginId || user.email;
 
     let shop = user.shopId
       ? pool.stripMongoId(await db.collection('shops').findOne({ shopId: user.shopId }))
@@ -177,6 +181,29 @@ router.post('/login', async (req, res) => {
 
     if (!user.shopId) {
       return res.status(403).json({ error: 'Account is not linked to any shop. Please contact store admin.' });
+    }
+
+    // Block inactive staff logins and pull latest staff permissions if linked
+    if (user.role !== 'admin') {
+      const staffQuery = {
+        shopId: user.shopId,
+        $or: [
+          { uid: user.uid },
+          ...(user.staffId ? [{ id: user.staffId }] : [])
+        ]
+      };
+      const staffDoc = await db.collection('staff').findOne(staffQuery);
+      if (staffDoc && staffDoc.status === 'inactive') {
+        return res.status(403).json({ error: 'Your staff account is inactive. Please contact Shop Admin.' });
+      }
+      if (staffDoc && !user.staffId) {
+        user.staffId = staffDoc.id;
+      }
+    }
+
+    if (shop && user.role !== 'admin' && shop.attendanceConfig) {
+      const { qrToken: _hiddenQr, ...safeAttCfg } = shop.attendanceConfig;
+      shop.attendanceConfig = safeAttCfg;
     }
 
     const token = jwt.sign({ uid: user.uid, shopId: user.shopId, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
@@ -240,10 +267,31 @@ router.get('/me', async (req, res) => {
     if (!userDoc) return res.status(401).json({ error: 'User not found' });
 
     userDoc.permissions = normalizePermissions(userDoc.permissions);
+    userDoc.permissionsConfigured = Boolean(userDoc.permissionsConfigured);
+    userDoc.loginId = userDoc.loginId || userDoc.email;
+
     const targetShopId = userDoc.shopId || tokenShopId;
+    if (userDoc.role !== 'admin' && targetShopId) {
+      const staffDoc = await db.collection('staff').findOne({
+        shopId: targetShopId,
+        $or: [{ uid: userDoc.uid }, ...(userDoc.staffId ? [{ id: userDoc.staffId }] : [])]
+      });
+      if (staffDoc && staffDoc.status === 'inactive') {
+        return res.status(403).json({ error: 'Your staff account has been deactivated by Shop Admin.' });
+      }
+      if (staffDoc && !userDoc.staffId) {
+        userDoc.staffId = staffDoc.id;
+      }
+    }
+
     const shop = targetShopId
       ? pool.stripMongoId(await db.collection('shops').findOne({ shopId: targetShopId }))
       : null;
+
+    if (shop && userDoc.role !== 'admin' && shop.attendanceConfig) {
+      const { qrToken: _hiddenQr, ...safeAttCfg } = shop.attendanceConfig;
+      shop.attendanceConfig = safeAttCfg;
+    }
 
     res.json({ user: userDoc, shop: shop || null });
   } catch (error) {

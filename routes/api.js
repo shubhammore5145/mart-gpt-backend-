@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -1290,6 +1291,25 @@ router.post('/transactions', async (req, res) => {
       await pool.withTransaction(async (db, session) => {
         await upsertNewCustomerOp(db, session);
 
+        const customerDoc = await db.collection('customers').findOne(
+          { id: customerId, shopId },
+          { projection: { _id: 0, balance: 1, creditLimit: 1, name: 1 }, session }
+        );
+        if (customerDoc) {
+          const cLimit = Number(customerDoc.creditLimit || 0);
+          const cBal = Number(customerDoc.balance || 0);
+          if (cLimit > 0 && (cBal + udharAmountToAdd) > cLimit) {
+            const left = Math.max(0, cLimit - cBal);
+            const limitErr = new Error(
+              left <= 0
+                ? `Credit limit of ₹${cLimit} ended for ${customerDoc.name || 'customer'} (Current due: ₹${cBal.toFixed(0)}).`
+                : `Credit limit exceeded for ${customerDoc.name || 'customer'}. Limit: ₹${cLimit}, Remaining allowed: ₹${left.toFixed(0)}.`
+            );
+            limitErr.statusCode = 400;
+            throw limitErr;
+          }
+        }
+
         const existingTx = await db.collection('transactions').findOne(
           { id: txId },
           { projection: { _id: 1 }, session }
@@ -1368,6 +1388,9 @@ router.post('/transactions', async (req, res) => {
 
     res.json({ success: true, id: txId });
   } catch (error) {
+    if (error?.statusCode === 400) {
+      return res.status(400).json({ error: error.message });
+    }
     console.error('Create Transaction Error:', error);
     res.status(500).json({ error: error.message });
   }
@@ -1448,6 +1471,27 @@ router.post('/udhar', async (req, res) => {
     const balanceDelta = type === 'payment' ? -numAmt : numAmt;
 
     await pool.withTransaction(async (db, session) => {
+      if (type !== 'payment' && customerId) {
+        const custDoc = await db.collection('customers').findOne(
+          { id: customerId, shopId: req.user.shopId },
+          { projection: { _id: 0, balance: 1, creditLimit: 1, name: 1 }, session }
+        );
+        if (custDoc) {
+          const cLimit = Number(custDoc.creditLimit || 0);
+          const cBal = Number(custDoc.balance || 0);
+          if (cLimit > 0 && (cBal + numAmt) > cLimit) {
+            const left = Math.max(0, cLimit - cBal);
+            const limitErr = new Error(
+              left <= 0
+                ? `Credit limit of ₹${cLimit} ended for ${custDoc.name || 'customer'}. Collect payment first.`
+                : `Credit limit exceeded for ${custDoc.name || 'customer'}. Limit: ₹${cLimit}, Remaining allowed: ₹${left.toFixed(0)}.`
+            );
+            limitErr.statusCode = 400;
+            throw limitErr;
+          }
+        }
+      }
+
       await db.collection('udhar_transactions').insertOne(
         {
           id: udharId,
@@ -1470,6 +1514,9 @@ router.post('/udhar', async (req, res) => {
 
     res.json({ success: true, id: udharId });
   } catch (err) {
+    if (err?.statusCode === 400) {
+      return res.status(400).json({ error: err.message });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -1483,6 +1530,10 @@ router.get('/shops', async (req, res) => {
 
     if (typeof shop.settings === 'string') {
       shop.settings = parseJsonSafe(shop.settings, {});
+    }
+    if (req.user.role !== 'admin' && shop.attendanceConfig) {
+      const { qrToken: _hiddenQr, ...safeCfg } = shop.attendanceConfig;
+      shop.attendanceConfig = safeCfg;
     }
     res.json(shop);
   } catch (err) {
@@ -1592,7 +1643,10 @@ router.get('/staff', async (req, res) => {
   try {
     const db = await pool.getDb();
     const rows = await db.collection('users')
-      .find({ shopId: req.user.shopId }, { projection: { _id: 0, uid: 1, email: 1, displayName: 1, role: 1, permissions: 1 } })
+      .find(
+        { shopId: req.user.shopId },
+        { projection: { _id: 0, uid: 1, email: 1, loginId: 1, staffId: 1, displayName: 1, role: 1, permissions: 1, permissionsConfigured: 1 } }
+      )
       .sort({ role: 1, displayName: 1 })
       .toArray();
 
@@ -1602,7 +1656,12 @@ router.get('/staff', async (req, res) => {
       else if (typeof r.permissions === 'string' && r.permissions.trim()) {
         perms = parseJsonSafe(r.permissions, []);
       }
-      return { ...r, permissions: perms };
+      return {
+        ...r,
+        loginId: r.loginId || r.email,
+        permissions: perms,
+        permissionsConfigured: Boolean(r.permissionsConfigured)
+      };
     });
     res.json(parsed);
   } catch (error) {
@@ -1620,10 +1679,16 @@ router.put('/staff/:uid/permissions', async (req, res) => {
 
   try {
     const db = await pool.getDb();
-    await db.collection('users').updateOne(
-      { uid: targetUid, shopId: req.user.shopId },
-      { $set: { permissions } }
-    );
+    await Promise.all([
+      db.collection('users').updateOne(
+        { uid: targetUid, shopId: req.user.shopId },
+        { $set: { permissions, permissionsConfigured: true } }
+      ),
+      db.collection('staff').updateOne(
+        { uid: targetUid, shopId: req.user.shopId },
+        { $set: { permissions, permissionsConfigured: true } }
+      )
+    ]);
     res.json({ success: true, permissions });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1640,7 +1705,13 @@ router.delete('/staff/:uid', async (req, res) => {
 
   try {
     const db = await pool.getDb();
-    await db.collection('users').deleteOne({ uid: req.params.uid, shopId: req.user.shopId });
+    await Promise.all([
+      db.collection('users').deleteOne({ uid: req.params.uid, shopId: req.user.shopId }),
+      db.collection('staff').updateOne(
+        { uid: req.params.uid, shopId: req.user.shopId },
+        { $set: { uid: null, loginId: null } }
+      )
+    ]);
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1905,14 +1976,125 @@ router.post('/purchases', async (req, res) => {
   }
 });
 
-// --- STAFF MANAGEMENT ---
+// --- STAFF MANAGEMENT (WITH LOGIN CREDENTIALS, PERMISSIONS & GEO-QR ATTENDANCE) ---
+const DEFAULT_STAFF_PERMISSIONS = ['pos', 'bill_store', 'customers'];
+
+function normalizeLoginIdentifier(raw) {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean) return '';
+  if (/\s/.test(clean) || clean.length < 3) {
+    return null;
+  }
+  return clean;
+}
+
+function getIstDateKey(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(date);
+}
+
+function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const earthRadiusM = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadiusM * c;
+}
+
+function buildAttendanceQrPayload(shopId, token) {
+  return `MARTGPT_ATT:${shopId}:${token}`;
+}
+
+function parseAttendanceQrPayload(rawQr, expectedShopId) {
+  const text = String(rawQr || '').trim();
+  if (!text) return { error: 'Empty QR code scanned.' };
+  if (text.startsWith('MARTGPT_ATT:')) {
+    const parts = text.split(':');
+    if (parts.length < 3) {
+      return { error: 'Invalid Shop Attendance QR format.' };
+    }
+    const qrShopId = parts[1];
+    const token = parts.slice(2).join(':').trim();
+    if (qrShopId !== expectedShopId) {
+      return { error: 'This QR code belongs to a different shop.' };
+    }
+    return { token };
+  }
+  return { token: text };
+}
+
 router.get('/staff-members', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const rows = pool.stripMongoIds(
-      await db.collection('staff').find({ shopId: req.user.shopId }).sort({ createdAt: -1 }).toArray()
-    );
-    res.json(rows);
+    const [staffRows, userRows] = await Promise.all([
+      db.collection('staff').find({ shopId: req.user.shopId }).sort({ createdAt: -1 }).toArray(),
+      db.collection('users')
+        .find(
+          { shopId: req.user.shopId },
+          { projection: { _id: 0, uid: 1, email: 1, loginId: 1, staffId: 1, displayName: 1, role: 1, permissions: 1, permissionsConfigured: 1 } }
+        )
+        .toArray()
+    ]);
+
+    const userByUid = new Map();
+    const userByStaffId = new Map();
+    userRows.forEach((u) => {
+      if (u.uid) userByUid.set(u.uid, u);
+      if (u.staffId) userByStaffId.set(u.staffId, u);
+    });
+
+    const linkedUids = new Set();
+    const linkedStaffIds = new Set();
+    const enriched = pool.stripMongoIds(staffRows).map((staff) => {
+      const linkedUser = (staff.uid && userByUid.get(staff.uid)) || userByStaffId.get(staff.id) || null;
+      const mergedPerms = linkedUser
+        ? (Array.isArray(linkedUser.permissions) ? linkedUser.permissions : [])
+        : (Array.isArray(staff.permissions) ? staff.permissions : []);
+      if (linkedUser?.uid) linkedUids.add(linkedUser.uid);
+      if (staff.id) linkedStaffIds.add(staff.id);
+      return {
+        ...staff,
+        uid: linkedUser?.uid || staff.uid || null,
+        loginId: linkedUser ? (linkedUser.loginId || linkedUser.email) : (staff.loginId || null),
+        permissions: mergedPerms,
+        permissionsConfigured: linkedUser ? Boolean(linkedUser.permissionsConfigured) : Boolean(staff.permissionsConfigured)
+      };
+    });
+
+    // Auto-bridge any legacy non-admin login users into staff directory
+    for (const u of userRows) {
+      if (u.role === 'admin') continue;
+      if ((u.uid && linkedUids.has(u.uid)) || (u.staffId && linkedStaffIds.has(u.staffId))) continue;
+      const bridgedId = u.staffId || crypto.randomUUID();
+      const bridgedStaff = {
+        id: bridgedId,
+        shopId: req.user.shopId,
+        uid: u.uid,
+        loginId: u.loginId || u.email,
+        name: u.displayName || u.email || 'Staff Member',
+        phone: u.phone || null,
+        role: 'Cashier',
+        salaryType: 'monthly',
+        salary: 0,
+        joinDate: getIstDateKey(),
+        address: null,
+        status: 'active',
+        permissions: Array.isArray(u.permissions) ? u.permissions : [...DEFAULT_STAFF_PERMISSIONS],
+        permissionsConfigured: Boolean(u.permissionsConfigured),
+        createdAt: new Date().toISOString()
+      };
+      await Promise.all([
+        db.collection('staff').insertOne({ ...bridgedStaff }),
+        u.uid ? db.collection('users').updateOne({ uid: u.uid, shopId: req.user.shopId }, { $set: { staffId: bridgedId } }) : Promise.resolve()
+      ]);
+      enriched.unshift(bridgedStaff);
+    }
+
+    res.json(enriched);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1921,22 +2103,91 @@ router.get('/staff-members', async (req, res) => {
 router.post('/staff-members', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const { id, name, phone, role, salaryType, salary, joinDate, address, status } = req.body;
+    const {
+      id, name, phone, role, salaryType, salary, joinDate, address, status,
+      loginId, password, permissions, createLogin
+    } = req.body;
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'Staff name is required.' });
+    }
+
     const staffId = id || crypto.randomUUID();
+    const wantsCredentials = Boolean(createLogin || (loginId && String(loginId).trim()) || (password && String(password).trim()));
+    const hasPermissionsInput = Array.isArray(permissions);
+
+    if ((wantsCredentials || hasPermissionsInput) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only Shop Admin can assign staff login credentials or permissions.' });
+    }
+
+    let createdUid = null;
+    let cleanLoginId = null;
+    const assignedPermissions = hasPermissionsInput
+      ? permissions.map((p) => String(p))
+      : [...DEFAULT_STAFF_PERMISSIONS];
+    const nowIso = new Date().toISOString();
+
+    if (wantsCredentials) {
+      cleanLoginId = normalizeLoginIdentifier(loginId);
+      if (!cleanLoginId) {
+        return res.status(400).json({ error: 'Login ID must be at least 3 characters with no spaces.' });
+      }
+      const cleanPass = String(password || '').trim();
+      if (cleanPass.length < 4) {
+        return res.status(400).json({ error: 'Staff Password must be at least 4 characters.' });
+      }
+
+      const idRegex = new RegExp(`^${pool.escapeRegex(cleanLoginId)}$`, 'i');
+      const existingUser = await db.collection('users').findOne({
+        $or: [{ loginId: { $regex: idRegex } }, { email: { $regex: idRegex } }]
+      });
+      if (existingUser) {
+        return res.status(400).json({ error: `Login ID "${cleanLoginId}" is already in use. Choose another ID.` });
+      }
+
+      createdUid = crypto.randomUUID();
+      const hashedPassword = await bcrypt.hash(cleanPass, 10);
+      await db.collection('users').insertOne({
+        uid: createdUid,
+        email: cleanLoginId,
+        loginId: cleanLoginId,
+        password: hashedPassword,
+        displayName: String(name).trim(),
+        phone: phone ? String(phone).trim() : null,
+        role: 'cashier',
+        shopId: req.user.shopId,
+        staffId,
+        permissions: assignedPermissions,
+        permissionsConfigured: true,
+        createdAt: nowIso
+      });
+    }
+
     await db.collection('staff').insertOne({
       id: staffId,
       shopId: req.user.shopId,
-      name: name || '',
-      phone: phone || null,
+      uid: createdUid,
+      loginId: cleanLoginId,
+      name: String(name).trim(),
+      phone: phone ? String(phone).trim() : null,
       role: role || 'Helper',
       salaryType: salaryType || 'monthly',
       salary: Number(salary || 0),
       joinDate: joinDate || null,
-      address: address || null,
+      address: address ? String(address).trim() : null,
       status: status || 'active',
-      createdAt: new Date().toISOString()
+      permissions: assignedPermissions,
+      permissionsConfigured: Boolean(wantsCredentials || hasPermissionsInput),
+      createdAt: nowIso
     });
-    res.json({ success: true, id: staffId });
+
+    res.json({
+      success: true,
+      id: staffId,
+      uid: createdUid,
+      loginId: cleanLoginId,
+      permissions: assignedPermissions
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1945,23 +2196,133 @@ router.post('/staff-members', async (req, res) => {
 router.put('/staff-members/:id', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const { name, phone, role, salaryType, salary, joinDate, address, status } = req.body;
+    const existingStaff = await db.collection('staff').findOne({ id: req.params.id, shopId: req.user.shopId });
+    if (!existingStaff) {
+      return res.status(404).json({ error: 'Staff member not found.' });
+    }
+
+    const {
+      name, phone, role, salaryType, salary, joinDate, address, status,
+      loginId, password, permissions
+    } = req.body;
+
+    const wantsCredentialEdit = loginId !== undefined || (password && String(password).trim() !== '');
+    const wantsPermissionsEdit = Array.isArray(permissions);
+
+    if ((wantsCredentialEdit || wantsPermissionsEdit) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only Shop Admin can modify staff login credentials or permissions.' });
+    }
+
+    const nextName = name !== undefined ? String(name).trim() : existingStaff.name;
+    const nextPhone = phone !== undefined ? (String(phone).trim() || null) : existingStaff.phone;
+    const nextPermissions = wantsPermissionsEdit
+      ? permissions.map((p) => String(p))
+      : (Array.isArray(existingStaff.permissions) ? existingStaff.permissions : [...DEFAULT_STAFF_PERMISSIONS]);
+
+    let nextUid = existingStaff.uid || null;
+    let nextLoginId = existingStaff.loginId || null;
+
+    if (nextUid) {
+      const existingUser = await db.collection('users').findOne({ uid: nextUid, shopId: req.user.shopId });
+      if (existingUser && existingUser.role !== 'admin') {
+        const userUpdates = {
+          displayName: nextName,
+          phone: nextPhone,
+          staffId: existingStaff.id,
+          ...(wantsPermissionsEdit ? { permissions: nextPermissions, permissionsConfigured: true } : {})
+        };
+
+        if (loginId !== undefined && String(loginId).trim() !== '') {
+          const cleanLoginId = normalizeLoginIdentifier(loginId);
+          if (!cleanLoginId) {
+            return res.status(400).json({ error: 'Login ID must be at least 3 characters with no spaces.' });
+          }
+          const idRegex = new RegExp(`^${pool.escapeRegex(cleanLoginId)}$`, 'i');
+          const dupUser = await db.collection('users').findOne({
+            uid: { $ne: nextUid },
+            $or: [{ loginId: { $regex: idRegex } }, { email: { $regex: idRegex } }]
+          });
+          if (dupUser) {
+            return res.status(400).json({ error: `Login ID "${cleanLoginId}" is already taken.` });
+          }
+          userUpdates.loginId = cleanLoginId;
+          userUpdates.email = cleanLoginId;
+          nextLoginId = cleanLoginId;
+        }
+
+        if (password && String(password).trim() !== '') {
+          const cleanPass = String(password).trim();
+          if (cleanPass.length < 4) {
+            return res.status(400).json({ error: 'New password must be at least 4 characters.' });
+          }
+          userUpdates.password = await bcrypt.hash(cleanPass, 10);
+        }
+
+        await db.collection('users').updateOne(
+          { uid: nextUid, shopId: req.user.shopId },
+          { $set: userUpdates }
+        );
+      } else if (!existingUser) {
+        nextUid = null;
+      }
+    } else if (loginId && String(loginId).trim() !== '') {
+      // Linking a brand-new login account to an existing staff member
+      const cleanLoginId = normalizeLoginIdentifier(loginId);
+      if (!cleanLoginId) {
+        return res.status(400).json({ error: 'Login ID must be at least 3 characters with no spaces.' });
+      }
+      const cleanPass = String(password || '').trim();
+      if (cleanPass.length < 4) {
+        return res.status(400).json({ error: 'Password (at least 4 characters) is required when creating a Login ID.' });
+      }
+      const idRegex = new RegExp(`^${pool.escapeRegex(cleanLoginId)}$`, 'i');
+      const dupUser = await db.collection('users').findOne({
+        $or: [{ loginId: { $regex: idRegex } }, { email: { $regex: idRegex } }]
+      });
+      if (dupUser) {
+        return res.status(400).json({ error: `Login ID "${cleanLoginId}" is already in use.` });
+      }
+
+      nextUid = crypto.randomUUID();
+      nextLoginId = cleanLoginId;
+      const hashedPassword = await bcrypt.hash(cleanPass, 10);
+      await db.collection('users').insertOne({
+        uid: nextUid,
+        email: cleanLoginId,
+        loginId: cleanLoginId,
+        password: hashedPassword,
+        displayName: nextName,
+        phone: nextPhone,
+        role: 'cashier',
+        shopId: req.user.shopId,
+        staffId: existingStaff.id,
+        permissions: nextPermissions,
+        permissionsConfigured: true,
+        createdAt: new Date().toISOString()
+      });
+    }
+
     await db.collection('staff').updateOne(
       { id: req.params.id, shopId: req.user.shopId },
       {
         $set: {
-          name,
-          phone: phone || null,
-          role: role || 'Helper',
-          salaryType: salaryType || 'monthly',
-          salary: Number(salary || 0),
-          joinDate: joinDate || null,
-          address: address || null,
-          status: status || 'active'
+          name: nextName,
+          phone: nextPhone,
+          role: role !== undefined ? role : existingStaff.role,
+          salaryType: salaryType !== undefined ? salaryType : existingStaff.salaryType,
+          salary: salary !== undefined ? Number(salary || 0) : existingStaff.salary,
+          joinDate: joinDate !== undefined ? (joinDate || null) : existingStaff.joinDate,
+          address: address !== undefined ? (String(address).trim() || null) : existingStaff.address,
+          status: status !== undefined ? status : existingStaff.status,
+          uid: nextUid,
+          loginId: nextLoginId,
+          permissions: nextPermissions,
+          ...(wantsPermissionsEdit || nextUid ? { permissionsConfigured: true } : {})
         }
       }
     );
-    res.json({ success: true });
+
+    res.json({ success: true, uid: nextUid, loginId: nextLoginId, permissions: nextPermissions });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1970,12 +2331,140 @@ router.put('/staff-members/:id', async (req, res) => {
 router.delete('/staff-members/:id', async (req, res) => {
   try {
     const db = await pool.getDb();
-    await Promise.all([
+    const staffDoc = await db.collection('staff').findOne({ id: req.params.id, shopId: req.user.shopId });
+    const ops = [
       db.collection('staff').deleteOne({ id: req.params.id, shopId: req.user.shopId }),
       db.collection('staff_attendance').deleteMany({ staffId: req.params.id, shopId: req.user.shopId }),
       db.collection('staff_salary_payments').deleteMany({ staffId: req.params.id, shopId: req.user.shopId })
-    ]);
+    ];
+    if (staffDoc?.uid && req.user.role === 'admin' && staffDoc.uid !== req.user.uid) {
+      ops.push(
+        db.collection('users').deleteOne({ uid: staffDoc.uid, shopId: req.user.shopId, role: { $ne: 'admin' } })
+      );
+    }
+    await Promise.all(ops);
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- SHOP ATTENDANCE QR & 50M LOCATION CONFIG (QR IS ADMIN-ONLY) ---
+router.get('/staff-attendance/config', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const shop = pool.stripMongoId(await db.collection('shops').findOne({ shopId: req.user.shopId }));
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    const cfg = shop.attendanceConfig || {};
+    const latNum = Number(cfg.latitude);
+    const lngNum = Number(cfg.longitude);
+    const hasLocation = Number.isFinite(latNum) && Number.isFinite(lngNum);
+    const hasQr = Boolean(cfg.qrToken);
+    const radiusMeters = Number(cfg.radiusMeters) > 0 ? Number(cfg.radiusMeters) : 50;
+
+    const basePayload = {
+      shopId: req.user.shopId,
+      shopName: shop.name || 'Store',
+      isConfigured: hasLocation && hasQr,
+      hasQr,
+      hasLocation,
+      latitude: hasLocation ? latNum : null,
+      longitude: hasLocation ? lngNum : null,
+      radiusMeters,
+      addressLabel: cfg.addressLabel || shop.address || '',
+      updatedAt: cfg.updatedAt || null
+    };
+
+    if (req.user.role === 'admin') {
+      return res.json({
+        ...basePayload,
+        qrToken: cfg.qrToken || null,
+        qrPayload: hasQr ? buildAttendanceQrPayload(req.user.shopId, cfg.qrToken) : null,
+        qrGeneratedAt: cfg.qrGeneratedAt || null
+      });
+    }
+
+    // Security: Non-admin staff must NEVER receive the QR token or QR payload via API
+    return res.json(basePayload);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/staff-attendance/config', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only Shop Admin can configure attendance location or generate the Shop QR.' });
+  }
+
+  try {
+    const db = await pool.getDb();
+    const shop = await db.collection('shops').findOne({ shopId: req.user.shopId });
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    const { latitude, longitude, radiusMeters, addressLabel, regenerateQr } = req.body;
+    const latNum = Number(latitude);
+    const lngNum = Number(longitude);
+
+    if (
+      latitude === undefined || latitude === null || latitude === '' ||
+      longitude === undefined || longitude === null || longitude === '' ||
+      !Number.isFinite(latNum) || !Number.isFinite(lngNum) ||
+      latNum < -90 || latNum > 90 || lngNum < -180 || lngNum > 180
+    ) {
+      return res.status(400).json({ error: 'Valid Shop GPS Latitude & Longitude are required before generating Attendance QR.' });
+    }
+
+    const existingCfg = shop.attendanceConfig || {};
+    const radiusNum = Math.max(10, Math.min(200, Math.round(Number(radiusMeters) || 50)));
+    const shouldGenerateNewToken = !existingCfg.qrToken || Boolean(regenerateQr);
+    const qrToken = shouldGenerateNewToken
+      ? crypto.randomBytes(12).toString('hex').toUpperCase()
+      : existingCfg.qrToken;
+    const nowIso = new Date().toISOString();
+
+    const nextConfig = {
+      qrToken,
+      latitude: Number(latNum.toFixed(7)),
+      longitude: Number(lngNum.toFixed(7)),
+      radiusMeters: radiusNum,
+      addressLabel: addressLabel !== undefined ? String(addressLabel).trim() : (existingCfg.addressLabel || shop.address || ''),
+      qrGeneratedAt: shouldGenerateNewToken ? nowIso : (existingCfg.qrGeneratedAt || nowIso),
+      updatedAt: nowIso
+    };
+
+    await db.collection('shops').updateOne(
+      { shopId: req.user.shopId },
+      { $set: { attendanceConfig: nextConfig } }
+    );
+
+    await recordAuditLog(db, req, {
+      action: 'attendance_qr_config',
+      entityType: 'shop',
+      entityId: req.user.shopId,
+      summary: `${shouldGenerateNewToken ? 'Generated' : 'Updated'} Single Shop Attendance QR (${radiusNum}m zone at ${nextConfig.latitude}, ${nextConfig.longitude})`
+    });
+
+    res.json({
+      success: true,
+      shopId: req.user.shopId,
+      shopName: shop.name || 'Store',
+      isConfigured: true,
+      hasQr: true,
+      hasLocation: true,
+      qrToken: nextConfig.qrToken,
+      qrPayload: buildAttendanceQrPayload(req.user.shopId, nextConfig.qrToken),
+      latitude: nextConfig.latitude,
+      longitude: nextConfig.longitude,
+      radiusMeters: nextConfig.radiusMeters,
+      addressLabel: nextConfig.addressLabel,
+      qrGeneratedAt: nextConfig.qrGeneratedAt,
+      updatedAt: nextConfig.updatedAt
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1985,7 +2474,7 @@ router.delete('/staff-members/:id', async (req, res) => {
 router.get('/staff-attendance', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const { month, date, staffId } = req.query;
+    const { month, date, staffId, mine } = req.query;
     const filter = { shopId: req.user.shopId };
 
     if (date) {
@@ -1993,7 +2482,25 @@ router.get('/staff-attendance', async (req, res) => {
     } else if (month) {
       filter.date = { $regex: new RegExp(`^${pool.escapeRegex(String(month))}`) };
     }
-    if (staffId) {
+
+    // Non-admin users can ONLY view their own attendance records
+    if (req.user.role !== 'admin' || mine === 'true') {
+      const userDoc = await db.collection('users').findOne(
+        { uid: req.user.uid, shopId: req.user.shopId },
+        { projection: { _id: 0, staffId: 1, uid: 1 } }
+      );
+      let myStaffDoc = null;
+      if (userDoc?.staffId) {
+        myStaffDoc = await db.collection('staff').findOne({ id: userDoc.staffId, shopId: req.user.shopId });
+      }
+      if (!myStaffDoc) {
+        myStaffDoc = await db.collection('staff').findOne({ uid: req.user.uid, shopId: req.user.shopId });
+      }
+      if (!myStaffDoc) {
+        return res.json([]);
+      }
+      filter.staffId = myStaffDoc.id;
+    } else if (staffId) {
       filter.staffId = String(staffId);
     }
 
@@ -2023,7 +2530,13 @@ router.post('/staff-attendance', async (req, res) => {
       if (existing) {
         await db.collection('staff_attendance').updateOne(
           { id: existing.id, shopId: req.user.shopId },
-          { $set: { status: item.status || 'present', notes: item.notes || null } }
+          {
+            $set: {
+              status: item.status || 'present',
+              notes: item.notes || null,
+              method: existing.method || 'manual'
+            }
+          }
         );
       } else {
         await db.collection('staff_attendance').insertOne({
@@ -2032,6 +2545,8 @@ router.post('/staff-attendance', async (req, res) => {
           staffId: item.staffId,
           date: item.date,
           status: item.status || 'present',
+          method: 'manual',
+          qrVerified: false,
           notes: item.notes || null,
           createdAt: new Date().toISOString()
         });
@@ -2039,6 +2554,196 @@ router.post('/staff-attendance', async (req, res) => {
     }
 
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/staff-attendance/qr-checkin', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const { qrCode, latitude, longitude, accuracy, notes } = req.body;
+
+    const shop = await db.collection('shops').findOne({ shopId: req.user.shopId });
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found.' });
+    }
+
+    const cfg = shop.attendanceConfig || {};
+    const shopLat = Number(cfg.latitude);
+    const shopLng = Number(cfg.longitude);
+    const radiusMeters = Number(cfg.radiusMeters) > 0 ? Number(cfg.radiusMeters) : 50;
+
+    if (!cfg.qrToken || !Number.isFinite(shopLat) || !Number.isFinite(shopLng)) {
+      return res.status(400).json({
+        code: 'NOT_CONFIGURED',
+        error: 'Shop Attendance QR & Location are not set up yet. Ask Admin to generate QR & set shop location first.'
+      });
+    }
+
+    // 1. Validate Single Shop QR Token
+    const parsedQr = parseAttendanceQrPayload(qrCode, req.user.shopId);
+    if (parsedQr.error || parsedQr.token !== cfg.qrToken) {
+      return res.status(400).json({
+        code: 'INVALID_QR',
+        error: parsedQr.error || 'Invalid or expired Shop Attendance QR Code. Please scan the active QR printed by Admin.'
+      });
+    }
+
+    // 2. Validate Live Staff GPS Location & Strict 50m Range
+    const staffLat = Number(latitude);
+    const staffLng = Number(longitude);
+    if (
+      latitude === undefined || latitude === null || latitude === '' ||
+      longitude === undefined || longitude === null || longitude === '' ||
+      !Number.isFinite(staffLat) || !Number.isFinite(staffLng) ||
+      staffLat < -90 || staffLat > 90 || staffLng < -180 || staffLng > 180
+    ) {
+      return res.status(400).json({
+        code: 'LOCATION_REQUIRED',
+        error: 'Live GPS location is required to mark attendance. Turn ON Location and try again.'
+      });
+    }
+
+    const accNum = toOptNum(accuracy);
+    if (accNum !== null && accNum > 500) {
+      return res.status(400).json({
+        code: 'WEAK_GPS',
+        error: `GPS accuracy is too weak (±${Math.round(accNum)}m). Turn ON High-Accuracy Location and retry at the shop.`
+      });
+    }
+
+    const rawDistance = calculateDistanceMeters(shopLat, shopLng, staffLat, staffLng);
+    const distanceMeters = Math.round(rawDistance);
+
+    if (rawDistance > radiusMeters) {
+      return res.status(403).json({
+        code: 'OUT_OF_RANGE',
+        distanceMeters,
+        radiusMeters,
+        error: `Attendance Blocked: You are ${distanceMeters}m away from the shop. Allowed range is ${radiusMeters}m.`
+      });
+    }
+
+    // 3. Resolve Linked Staff Member
+    const userDoc = await db.collection('users').findOne({ uid: req.user.uid, shopId: req.user.shopId });
+    if (!userDoc) {
+      return res.status(401).json({ error: 'User account not found.' });
+    }
+
+    let staffDoc = null;
+    if (userDoc.staffId) {
+      staffDoc = await db.collection('staff').findOne({ id: userDoc.staffId, shopId: req.user.shopId });
+    }
+    if (!staffDoc) {
+      staffDoc = await db.collection('staff').findOne({ uid: req.user.uid, shopId: req.user.shopId });
+    }
+
+    // Allow Admin to verify live QR + GPS setup without creating a dummy payroll record
+    if (!staffDoc && req.user.role === 'admin') {
+      return res.json({
+        success: true,
+        adminTestVerified: true,
+        distanceMeters,
+        radiusMeters,
+        message: `Admin Verification Passed! Live QR + GPS matched (${distanceMeters}m away, within ${radiusMeters}m range).`
+      });
+    }
+
+    if (!staffDoc) {
+      const autoStaffId = crypto.randomUUID();
+      staffDoc = {
+        id: autoStaffId,
+        shopId: req.user.shopId,
+        uid: req.user.uid,
+        loginId: userDoc.loginId || userDoc.email,
+        name: userDoc.displayName || userDoc.email || 'Staff Member',
+        phone: userDoc.phone || null,
+        role: 'Cashier',
+        salaryType: 'monthly',
+        salary: 0,
+        joinDate: getIstDateKey(),
+        status: 'active',
+        permissions: Array.isArray(userDoc.permissions) ? userDoc.permissions : [...DEFAULT_STAFF_PERMISSIONS],
+        permissionsConfigured: Boolean(userDoc.permissionsConfigured),
+        createdAt: new Date().toISOString()
+      };
+      await Promise.all([
+        db.collection('staff').insertOne(staffDoc),
+        db.collection('users').updateOne({ uid: req.user.uid, shopId: req.user.shopId }, { $set: { staffId: autoStaffId } })
+      ]);
+    }
+
+    if (staffDoc.status === 'inactive') {
+      return res.status(403).json({ error: 'Your staff account is inactive. Contact Admin.' });
+    }
+
+    // 4. Record Verified Today (IST) Attendance
+    const todayIst = getIstDateKey();
+    const nowIso = new Date().toISOString();
+    const existing = await db.collection('staff_attendance').findOne({
+      shopId: req.user.shopId,
+      staffId: staffDoc.id,
+      date: todayIst
+    });
+
+    if (existing && existing.method === 'qr_gps' && existing.status === 'present') {
+      const checkedAt = new Date(existing.checkInTime || existing.createdAt).toLocaleTimeString('en-IN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: 'Asia/Kolkata'
+      });
+      return res.json({
+        success: true,
+        alreadyMarked: true,
+        distanceMeters,
+        radiusMeters,
+        record: pool.stripMongoId(existing),
+        message: `Already marked Present today at ${checkedAt} (${existing.distanceMeters ?? distanceMeters}m away).`
+      });
+    }
+
+    const attendanceNote = String(notes || '').trim() || `QR + Live GPS Verified (${distanceMeters}m away)`;
+    const fields = {
+      status: 'present',
+      staffName: staffDoc.name,
+      method: 'qr_gps',
+      qrVerified: true,
+      checkInTime: nowIso,
+      checkInLat: Number(staffLat.toFixed(7)),
+      checkInLng: Number(staffLng.toFixed(7)),
+      checkInAccuracy: accNum !== null ? Math.round(accNum) : null,
+      distanceMeters,
+      notes: attendanceNote
+    };
+
+    let savedRecord;
+    if (existing) {
+      await db.collection('staff_attendance').updateOne(
+        { id: existing.id, shopId: req.user.shopId },
+        { $set: fields }
+      );
+      savedRecord = pool.stripMongoId({ ...existing, ...fields });
+    } else {
+      savedRecord = {
+        id: crypto.randomUUID(),
+        shopId: req.user.shopId,
+        staffId: staffDoc.id,
+        date: todayIst,
+        ...fields,
+        createdAt: nowIso
+      };
+      await db.collection('staff_attendance').insertOne({ ...savedRecord });
+    }
+
+    res.json({
+      success: true,
+      alreadyMarked: false,
+      distanceMeters,
+      radiusMeters,
+      record: savedRecord,
+      message: `Attendance marked Present for ${staffDoc.name}! Verified ${distanceMeters}m from shop (within ${radiusMeters}m).`
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

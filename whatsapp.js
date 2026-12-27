@@ -86,14 +86,21 @@ async function persistBaileysSessionToDb(shopId) {
 
     const pool = require('./db');
     const db = await pool.getDb();
-    const entries = fs.readdirSync(authDir);
+    const entries = await fs.promises.readdir(authDir);
     const files = {};
+    let count = 0;
     for (const name of entries) {
       if (!name.endsWith('.json')) continue;
       const fullPath = path.join(authDir, name);
-      const stat = fs.statSync(fullPath);
-      if (stat.isFile() && stat.size <= 512 * 1024) {
-        files[name] = fs.readFileSync(fullPath, 'utf8');
+      try {
+        const stat = await fs.promises.stat(fullPath);
+        if (stat.isFile() && stat.size <= 512 * 1024) {
+          files[name] = await fs.promises.readFile(fullPath, 'utf8');
+        }
+      } catch {}
+      count += 1;
+      if (count % 50 === 0) {
+        await new Promise((r) => setImmediate(r));
       }
     }
     if (!files['creds.json']) return;
@@ -130,13 +137,18 @@ async function deleteDbSession(shopId) {
   } catch {}
 }
 
-function hydrateSessionFiles(shopId, files) {
+async function hydrateSessionFiles(shopId, files) {
   if (!files || typeof files !== 'object' || !files['creds.json']) return false;
   const authDir = getAuthDir(shopId);
+  let count = 0;
   for (const [name, content] of Object.entries(files)) {
     if (!name.endsWith('.json') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
     const target = path.join(authDir, name);
-    fs.writeFileSync(target, String(content), 'utf8');
+    await fs.promises.writeFile(target, String(content), 'utf8');
+    count += 1;
+    if (count % 50 === 0) {
+      await new Promise((r) => setImmediate(r));
+    }
   }
   return hasSavedCredentials(shopId);
 }
@@ -500,23 +512,7 @@ async function restoreAllSavedSessions() {
   try {
     const shopIdsToRestore = new Set();
 
-    // 1. Hydrate saved Baileys sessions from MongoDB (survives Render restarts/redeploy)
-    try {
-      const pool = require('./db');
-      const db = await pool.getDb();
-      const savedDocs = await db.collection('whatsapp_sessions').find({}).toArray();
-      for (const doc of savedDocs) {
-        if (doc?.shopId && doc.shopId !== 'default' && doc.files?.['creds.json']) {
-          if (hydrateSessionFiles(doc.shopId, doc.files)) {
-            shopIdsToRestore.add(doc.shopId);
-          }
-        }
-      }
-    } catch (dbErr) {
-      console.warn('[WhatsApp] MongoDB session hydration notice:', dbErr.message);
-    }
-
-    // 2. Also include any local disk sessions
+    // 1. Check local disk sessions first (instant, avoids rewriting 8k+ files on every restart)
     const baseDir = path.join(__dirname, '.baileys_auth');
     if (fs.existsSync(baseDir)) {
       const items = fs.readdirSync(baseDir, { withFileTypes: true });
@@ -525,6 +521,26 @@ async function restoreAllSavedSessions() {
           shopIdsToRestore.add(item.name);
         }
       }
+    }
+
+    // 2. Hydrate missing Baileys sessions from MongoDB (survives fresh Render restarts/redeploys)
+    try {
+      const pool = require('./db');
+      const db = await pool.getDb();
+      const metaDocs = await db
+        .collection('whatsapp_sessions')
+        .find({}, { projection: { shopId: 1 } })
+        .toArray();
+      for (const meta of metaDocs) {
+        const sid = meta?.shopId;
+        if (!sid || sid === 'default' || shopIdsToRestore.has(sid)) continue;
+        const fullDoc = await db.collection('whatsapp_sessions').findOne({ shopId: sid });
+        if (fullDoc?.files?.['creds.json'] && (await hydrateSessionFiles(sid, fullDoc.files))) {
+          shopIdsToRestore.add(sid);
+        }
+      }
+    } catch (dbErr) {
+      console.warn('[WhatsApp] MongoDB session hydration notice:', dbErr.message);
     }
 
     let delay = 0;

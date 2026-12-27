@@ -1978,6 +1978,126 @@ router.post('/purchases', async (req, res) => {
 
 // --- STAFF MANAGEMENT (WITH LOGIN CREDENTIALS, PERMISSIONS & GEO-QR ATTENDANCE) ---
 const DEFAULT_STAFF_PERMISSIONS = ['pos', 'bill_store', 'customers'];
+const DEFAULT_SHIFT_START = '09:00';
+const DEFAULT_SHIFT_END = '21:00';
+
+function normalizeShiftTime(raw, fallback) {
+  const s = String(raw || '').trim();
+  if (/^([01]\d|2[0-3]):[0-5]\d$/.test(s)) return s;
+  return fallback;
+}
+
+function parseIstDateTimeMs(dateStr, hhmm) {
+  if (!dateStr || !hhmm || !/^\d{2}:\d{2}$/.test(String(hhmm))) return null;
+  const d = new Date(`${dateStr}T${hhmm}:00+05:30`);
+  return Number.isNaN(d.getTime()) ? null : d.getTime();
+}
+
+function formatTime24To12Backend(hhmm) {
+  if (!hhmm || !/^\d{2}:\d{2}$/.test(String(hhmm))) return hhmm || '—';
+  const [hStr, mStr] = String(hhmm).split(':');
+  const h = Number(hStr);
+  const m = Number(mStr);
+  const period = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+function formatIstTimeBackend(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Kolkata'
+  });
+}
+
+function formatDurationBackend(mins) {
+  const mTotal = Math.max(0, Math.round(Number(mins) || 0));
+  const h = Math.floor(mTotal / 60);
+  const m = mTotal % 60;
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+async function createStaffAdminNotification(db, { shopId, title, message, type, alertKey = null }) {
+  try {
+    if (!shopId || !title || !message) return false;
+    if (alertKey) {
+      const existing = await db.collection('notifications').findOne({ shopId, alertKey });
+      if (existing) return false;
+    }
+    await db.collection('notifications').insertOne({
+      id: crypto.randomUUID(),
+      shopId,
+      title,
+      message,
+      type: type || 'staff_alert',
+      alertKey,
+      channel: 'in_app',
+      actionUrl: '/staff',
+      isRead: 0,
+      createdAt: new Date().toISOString()
+    });
+    return true;
+  } catch (err) {
+    console.warn('Staff admin notification warning:', err.message);
+    return false;
+  }
+}
+
+async function checkMissedStaffCheckouts(db, targetShopId = null) {
+  try {
+    const todayIst = getIstDateKey();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const query = {
+      date: todayIst,
+      checkInTime: { $ne: null },
+      checkOutTime: null,
+      missedCheckoutNotifiedAt: null
+    };
+    if (targetShopId) query.shopId = targetShopId;
+
+    const openRecords = await db.collection('staff_attendance').find(query).toArray();
+    if (!openRecords.length) return 0;
+
+    let notifiedCount = 0;
+    for (const att of openRecords) {
+      if (!att.checkInTime || att.checkOutTime || att.missedCheckoutNotifiedAt) continue;
+      const staffDoc = await db.collection('staff').findOne({ id: att.staffId, shopId: att.shopId });
+      const shiftStart = normalizeShiftTime(att.scheduledStart || staffDoc?.shiftStart, DEFAULT_SHIFT_START);
+      const shiftEnd = normalizeShiftTime(att.scheduledEnd || staffDoc?.shiftEnd, DEFAULT_SHIFT_END);
+
+      const startMs = parseIstDateTimeMs(todayIst, shiftStart);
+      let endMs = parseIstDateTimeMs(todayIst, shiftEnd);
+      if (!endMs) continue;
+      if (startMs !== null && endMs <= startMs) {
+        endMs += 24 * 60 * 60 * 1000;
+      }
+
+      if (nowMs > endMs) {
+        const staffName = staffDoc?.name || att.staffName || 'Staff Member';
+        const alertKey = `missed_checkout_${att.shopId}_${att.staffId}_${todayIst}`;
+        const created = await createStaffAdminNotification(db, {
+          shopId: att.shopId,
+          title: `Missed Check-Out — ${staffName}`,
+          message: `${staffName}'s shift ended at ${formatTime24To12Backend(shiftEnd)}, but they have not checked OUT yet (Checked IN at ${formatIstTimeBackend(att.checkInTime)}).`,
+          type: 'staff_missed_checkout',
+          alertKey
+        });
+        await db.collection('staff_attendance').updateOne(
+          { id: att.id, shopId: att.shopId },
+          { $set: { missedCheckoutNotifiedAt: nowIso } }
+        );
+        if (created) notifiedCount += 1;
+      }
+    }
+    return notifiedCount;
+  } catch (err) {
+    console.warn('checkMissedStaffCheckouts notice:', err.message);
+    return 0;
+  }
+}
 
 function normalizeLoginIdentifier(raw) {
   const clean = String(raw || '').trim().toLowerCase();
@@ -2104,7 +2224,7 @@ router.post('/staff-members', async (req, res) => {
   try {
     const db = await pool.getDb();
     const {
-      id, name, phone, role, salaryType, salary, joinDate, address, status,
+      id, name, phone, role, salaryType, salary, shiftStart, shiftEnd, joinDate, address, status,
       loginId, password, permissions, createLogin
     } = req.body;
 
@@ -2173,6 +2293,8 @@ router.post('/staff-members', async (req, res) => {
       role: role || 'Helper',
       salaryType: salaryType || 'monthly',
       salary: Number(salary || 0),
+      shiftStart: normalizeShiftTime(shiftStart, DEFAULT_SHIFT_START),
+      shiftEnd: normalizeShiftTime(shiftEnd, DEFAULT_SHIFT_END),
       joinDate: joinDate || null,
       address: address ? String(address).trim() : null,
       status: status || 'active',
@@ -2202,7 +2324,7 @@ router.put('/staff-members/:id', async (req, res) => {
     }
 
     const {
-      name, phone, role, salaryType, salary, joinDate, address, status,
+      name, phone, role, salaryType, salary, shiftStart, shiftEnd, joinDate, address, status,
       loginId, password, permissions
     } = req.body;
 
@@ -2311,6 +2433,12 @@ router.put('/staff-members/:id', async (req, res) => {
           role: role !== undefined ? role : existingStaff.role,
           salaryType: salaryType !== undefined ? salaryType : existingStaff.salaryType,
           salary: salary !== undefined ? Number(salary || 0) : existingStaff.salary,
+          shiftStart: shiftStart !== undefined
+            ? normalizeShiftTime(shiftStart, DEFAULT_SHIFT_START)
+            : normalizeShiftTime(existingStaff.shiftStart, DEFAULT_SHIFT_START),
+          shiftEnd: shiftEnd !== undefined
+            ? normalizeShiftTime(shiftEnd, DEFAULT_SHIFT_END)
+            : normalizeShiftTime(existingStaff.shiftEnd, DEFAULT_SHIFT_END),
           joinDate: joinDate !== undefined ? (joinDate || null) : existingStaff.joinDate,
           address: address !== undefined ? (String(address).trim() || null) : existingStaff.address,
           status: status !== undefined ? status : existingStaff.status,
@@ -2388,7 +2516,15 @@ router.get('/staff-attendance/config', async (req, res) => {
     }
 
     // Security: Non-admin staff must NEVER receive the QR token or QR payload via API
-    return res.json(basePayload);
+    const staffDoc = await db.collection('staff').findOne({
+      shopId: req.user.shopId,
+      uid: req.user.uid
+    });
+    return res.json({
+      ...basePayload,
+      myShiftStart: normalizeShiftTime(staffDoc?.shiftStart, DEFAULT_SHIFT_START),
+      myShiftEnd: normalizeShiftTime(staffDoc?.shiftEnd, DEFAULT_SHIFT_END)
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2500,8 +2636,11 @@ router.get('/staff-attendance', async (req, res) => {
         return res.json([]);
       }
       filter.staffId = myStaffDoc.id;
-    } else if (staffId) {
-      filter.staffId = String(staffId);
+    } else {
+      await checkMissedStaffCheckouts(db, req.user.shopId);
+      if (staffId) {
+        filter.staffId = String(staffId);
+      }
     }
 
     const rows = pool.stripMongoIds(
@@ -2533,8 +2672,10 @@ router.post('/staff-attendance', async (req, res) => {
           {
             $set: {
               status: item.status || 'present',
-              notes: item.notes || null,
-              method: existing.method || 'manual'
+              notes: item.notes !== undefined ? (item.notes || null) : (existing.notes || null),
+              method: existing.method || 'manual',
+              ...(item.checkInTime !== undefined ? { checkInTime: item.checkInTime || null } : {}),
+              ...(item.checkOutTime !== undefined ? { checkOutTime: item.checkOutTime || null } : {})
             }
           }
         );
@@ -2678,42 +2819,134 @@ router.post('/staff-attendance/qr-checkin', async (req, res) => {
       return res.status(403).json({ error: 'Your staff account is inactive. Contact Admin.' });
     }
 
-    // 4. Record Verified Today (IST) Attendance
+    // 4. Record Verified Today (IST) Check-IN / Check-OUT with Shift & Overtime Calculation
     const todayIst = getIstDateKey();
-    const nowIso = new Date().toISOString();
+    const now = new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const shiftStart = normalizeShiftTime(staffDoc.shiftStart, DEFAULT_SHIFT_START);
+    const shiftEnd = normalizeShiftTime(staffDoc.shiftEnd, DEFAULT_SHIFT_END);
+    const shiftStartMs = parseIstDateTimeMs(todayIst, shiftStart);
+    let shiftEndMs = parseIstDateTimeMs(todayIst, shiftEnd);
+    if (shiftStartMs !== null && shiftEndMs !== null && shiftEndMs <= shiftStartMs) {
+      shiftEndMs += 24 * 60 * 60 * 1000;
+    }
+
     const existing = await db.collection('staff_attendance').findOne({
       shopId: req.user.shopId,
       staffId: staffDoc.id,
       date: todayIst
     });
 
-    if (existing && existing.method === 'qr_gps' && existing.status === 'present') {
-      const checkedAt = new Date(existing.checkInTime || existing.createdAt).toLocaleTimeString('en-IN', {
-        hour: '2-digit',
-        minute: '2-digit',
-        timeZone: 'Asia/Kolkata'
-      });
+    // Case A: Already checked IN and checked OUT today
+    if (existing && existing.checkInTime && existing.checkOutTime) {
       return res.json({
         success: true,
+        action: 'completed',
         alreadyMarked: true,
         distanceMeters,
         radiusMeters,
         record: pool.stripMongoId(existing),
-        message: `Already marked Present today at ${checkedAt} (${existing.distanceMeters ?? distanceMeters}m away).`
+        message: `Today's shift already completed: IN ${formatIstTimeBackend(existing.checkInTime)} • OUT ${formatIstTimeBackend(existing.checkOutTime)}${existing.workMinutes ? ` (${formatDurationBackend(existing.workMinutes)})` : ''}.`
       });
     }
 
-    const attendanceNote = String(notes || '').trim() || `QR + Live GPS Verified (${distanceMeters}m away)`;
+    // Case B: Already checked IN today -> Record CHECK-OUT (after 2 min accidental double-scan guard)
+    if (existing && existing.checkInTime && !existing.checkOutTime) {
+      const inMs = new Date(existing.checkInTime).getTime();
+      const diffMs = nowMs - inMs;
+      const diffSeconds = Math.floor(diffMs / 1000);
+
+      if (Number.isFinite(inMs) && diffSeconds < 120) {
+        return res.json({
+          success: true,
+          action: 'cooldown',
+          alreadyMarked: true,
+          distanceMeters,
+          radiusMeters,
+          record: pool.stripMongoId(existing),
+          message: `Already checked IN at ${formatIstTimeBackend(existing.checkInTime)}. Scan again when leaving (after 2 min) to Check OUT.`
+        });
+      }
+
+      const workMinutes = Number.isFinite(inMs) && diffMs > 0 ? Math.round(diffMs / 60000) : 0;
+      const existingEarlyOt = Math.max(0, Number(existing.earlyOvertimeMinutes) || 0);
+      const lateOvertimeMinutes = shiftEndMs !== null && nowMs > shiftEndMs
+        ? Math.round((nowMs - shiftEndMs) / 60000)
+        : 0;
+      const totalOtMinutes = existingEarlyOt + lateOvertimeMinutes;
+
+      const otParts = [];
+      if (existingEarlyOt > 0) otParts.push(`Early OT ${formatDurationBackend(existingEarlyOt)}`);
+      if (lateOvertimeMinutes > 0) otParts.push(`Late OT ${formatDurationBackend(lateOvertimeMinutes)}`);
+
+      const checkoutFields = {
+        staffName: staffDoc.name,
+        scheduledStart: existing.scheduledStart || shiftStart,
+        scheduledEnd: existing.scheduledEnd || shiftEnd,
+        checkOutTime: nowIso,
+        checkOutLat: Number(staffLat.toFixed(7)),
+        checkOutLng: Number(staffLng.toFixed(7)),
+        checkOutAccuracy: accNum !== null ? Math.round(accNum) : null,
+        checkOutDistanceMeters: distanceMeters,
+        workMinutes,
+        lateOvertimeMinutes,
+        overtimeMinutes: totalOtMinutes,
+        notes: String(notes || '').trim() || `IN ${formatIstTimeBackend(existing.checkInTime)} • OUT ${formatIstTimeBackend(nowIso)} (${formatDurationBackend(workMinutes)}${otParts.length ? ` • ${otParts.join(', ')}` : ''})`
+      };
+
+      await db.collection('staff_attendance').updateOne(
+        { id: existing.id, shopId: req.user.shopId },
+        { $set: checkoutFields }
+      );
+      const updatedRecord = pool.stripMongoId({ ...existing, ...checkoutFields });
+
+      return res.json({
+        success: true,
+        action: 'check_out',
+        alreadyMarked: false,
+        distanceMeters,
+        radiusMeters,
+        record: updatedRecord,
+        message: `Checked OUT for ${staffDoc.name} at ${formatIstTimeBackend(nowIso)} (${distanceMeters}m) • Worked: ${formatDurationBackend(workMinutes)}${totalOtMinutes > 0 ? ` • Overtime: ${formatDurationBackend(totalOtMinutes)}` : ''}.`
+      });
+    }
+
+    // Case C: First scan today -> Record CHECK-IN (early arrival counts as Overtime + alerts Admin)
+    const earlyOvertimeMinutes = shiftStartMs !== null && nowMs < shiftStartMs
+      ? Math.round((shiftStartMs - nowMs) / 60000)
+      : 0;
+    const lateArrivalMinutes = shiftStartMs !== null && nowMs > shiftStartMs
+      ? Math.round((nowMs - shiftStartMs) / 60000)
+      : 0;
+    const isEarlyCheckIn = earlyOvertimeMinutes > 0;
+
+    const attendanceNote = String(notes || '').trim() || (
+      isEarlyCheckIn
+        ? `Early Check-IN at ${formatIstTimeBackend(nowIso)} (Shift ${formatTime24To12Backend(shiftStart)} • ${formatDurationBackend(earlyOvertimeMinutes)} Early OT)`
+        : lateArrivalMinutes > 5
+          ? `Checked IN ${formatDurationBackend(lateArrivalMinutes)} late (${distanceMeters}m away)`
+          : `Checked IN via QR + GPS (${distanceMeters}m away)`
+    );
+
     const fields = {
       status: 'present',
       staffName: staffDoc.name,
       method: 'qr_gps',
       qrVerified: true,
+      scheduledStart: shiftStart,
+      scheduledEnd: shiftEnd,
       checkInTime: nowIso,
       checkInLat: Number(staffLat.toFixed(7)),
       checkInLng: Number(staffLng.toFixed(7)),
       checkInAccuracy: accNum !== null ? Math.round(accNum) : null,
       distanceMeters,
+      earlyCheckIn: isEarlyCheckIn,
+      earlyOvertimeMinutes,
+      lateOvertimeMinutes: 0,
+      overtimeMinutes: earlyOvertimeMinutes,
+      lateArrivalMinutes,
+      missedCheckoutNotifiedAt: null,
       notes: attendanceNote
     };
 
@@ -2736,13 +2969,28 @@ router.post('/staff-attendance/qr-checkin', async (req, res) => {
       await db.collection('staff_attendance').insertOne({ ...savedRecord });
     }
 
+    if (isEarlyCheckIn) {
+      await createStaffAdminNotification(db, {
+        shopId: req.user.shopId,
+        title: `Early Check-In (OT) — ${staffDoc.name}`,
+        message: `${staffDoc.name} checked IN early at ${formatIstTimeBackend(nowIso)} (Shift starts ${formatTime24To12Backend(shiftStart)} • ${formatDurationBackend(earlyOvertimeMinutes)} counted as Overtime).`,
+        type: 'staff_early_checkin',
+        alertKey: `early_checkin_${req.user.shopId}_${staffDoc.id}_${todayIst}`
+      });
+    }
+
     res.json({
       success: true,
+      action: 'check_in',
       alreadyMarked: false,
       distanceMeters,
       radiusMeters,
+      earlyOvertimeMinutes,
+      lateArrivalMinutes,
       record: savedRecord,
-      message: `Attendance marked Present for ${staffDoc.name}! Verified ${distanceMeters}m from shop (within ${radiusMeters}m).`
+      message: isEarlyCheckIn
+        ? `Early Check-IN for ${staffDoc.name} at ${formatIstTimeBackend(nowIso)}! ${formatDurationBackend(earlyOvertimeMinutes)} added to Overtime (Admin notified).`
+        : `Checked IN for ${staffDoc.name} at ${formatIstTimeBackend(nowIso)} (${distanceMeters}m from shop, within ${radiusMeters}m).`
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3654,4 +3902,5 @@ router.get('/audit-logs', async (req, res) => {
   }
 });
 
+router.checkMissedStaffCheckouts = checkMissedStaffCheckouts;
 module.exports = router;

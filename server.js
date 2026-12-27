@@ -121,6 +121,9 @@ async function checkAndSendScheduledSummaries() {
 
   try {
     const db = await pool.getDb();
+    if (typeof apiRoutes.checkMissedStaffCheckouts === 'function') {
+      await apiRoutes.checkMissedStaffCheckouts(db);
+    }
     const shops = await db.collection('shops').find({}, { projection: { shopId: 1, name: 1, phone: 1, settings: 1 } }).toArray();
 
     for (const shop of shops) {

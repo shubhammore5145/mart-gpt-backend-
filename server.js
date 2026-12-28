@@ -63,11 +63,44 @@ function authRateLimiter(req, res, next) {
 }
 
 // Clean up stale rate limit entries every 5 minutes
+const customerRateLimitMap = new Map();
+const MAX_CUSTOMER_APP_REQUESTS = 120; // Higher limit for customer catalog browsing & orders
+
+function customerAppRateLimiter(req, res, next) {
+  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const record = customerRateLimitMap.get(ip) || { count: 0, resetTime: now + RATE_LIMIT_WINDOW };
+
+  if (now > record.resetTime) {
+    record.count = 1;
+    record.resetTime = now + RATE_LIMIT_WINDOW;
+  } else {
+    record.count += 1;
+  }
+
+  customerRateLimitMap.set(ip, record);
+
+  if (record.count > MAX_CUSTOMER_APP_REQUESTS) {
+    const retryAfter = Math.ceil((record.resetTime - now) / 1000);
+    res.setHeader('Retry-After', retryAfter);
+    return res.status(429).json({
+      error: `Too many requests. Please wait ${retryAfter} seconds and try again.`,
+      retryAfter
+    });
+  }
+  next();
+}
+
 setInterval(() => {
   const now = Date.now();
   for (const [ip, record] of rateLimitMap.entries()) {
     if (now > record.resetTime) {
       rateLimitMap.delete(ip);
+    }
+  }
+  for (const [ip, record] of customerRateLimitMap.entries()) {
+    if (now > record.resetTime) {
+      customerRateLimitMap.delete(ip);
     }
   }
 }, 5 * 60 * 1000);
@@ -81,6 +114,7 @@ const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
 const superAdminRoutes = require('./routes/superadmin');
 const notificationsRoutes = require('./routes/notifications');
+const { ordersRouter, customerAppRouter } = require('./routes/orders');
 const {
   router: whatsappRoutes,
   generateAndSendNightlySummary,
@@ -124,6 +158,9 @@ async function checkAndSendScheduledSummaries() {
     if (typeof apiRoutes.checkMissedStaffCheckouts === 'function') {
       await apiRoutes.checkMissedStaffCheckouts(db);
     }
+    if (typeof apiRoutes.checkAndRunDailyDriveBackups === 'function') {
+      apiRoutes.checkAndRunDailyDriveBackups(db).catch(() => {});
+    }
     const shops = await db.collection('shops').find({}, { projection: { shopId: 1, name: 1, phone: 1, settings: 1 } }).toArray();
 
     for (const shop of shops) {
@@ -161,6 +198,8 @@ app.use('/api/auth', authRateLimiter, authRoutes);
 app.use('/api/superadmin', superAdminRoutes);
 app.use('/superadmin', superAdminRoutes);
 app.use('/api/notifications', notificationsRoutes);
+app.use('/api/customer-app', customerAppRateLimiter, customerAppRouter);
+app.use('/api/orders', ordersRouter);
 app.use('/api', apiRoutes);
 
 // Safe Global Error Handler for API

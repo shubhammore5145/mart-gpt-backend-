@@ -13,6 +13,15 @@ const {
   lookupUniversalBarcode,
   searchUniversalCatalog
 } = require('../lib/universalLookup');
+const {
+  buildShopBackupPayload,
+  runDriveBackupForShop,
+  getSafeDriveConfigResponse,
+  checkAndRunDailyDriveBackups,
+  normalizeTimeHHMM,
+  DEFAULT_BACKUP_TIME,
+  DEFAULT_FOLDER_NAME
+} = require('../lib/googleDriveBackup');
 
 function toOptNum(val) {
   if (val === undefined || val === null || val === '') return null;
@@ -137,8 +146,8 @@ router.get('/public/receipt/:id', async (req, res) => {
     }
 
     const [shopDoc, custDoc] = await Promise.all([
-      txDoc.shopId ? db.collection('shops').findOne({ shopId: txDoc.shopId }, { projection: { _id: 0 } }) : null,
-      txDoc.customerId ? db.collection('customers').findOne({ id: txDoc.customerId }, { projection: { _id: 0 } }) : null
+      txDoc.shopId ? db.collection('shops').findOne({ shopId: txDoc.shopId }, { projection: { _id: 0, name: 1, shopName: 1, phone: 1, address: 1, gstNumber: 1, upiId: 1 } }) : null,
+      txDoc.customerId && txDoc.shopId ? db.collection('customers').findOne({ id: txDoc.customerId, shopId: txDoc.shopId }, { projection: { _id: 0, name: 1, phone: 1 } }) : null
     ]);
 
     res.json({
@@ -1464,30 +1473,44 @@ router.get('/udhar', async (req, res) => {
 });
 
 router.post('/udhar', async (req, res) => {
-  const { id, customerId, amount, type, notes } = req.body;
+  const { id, customerId, amount, type, notes, transactionDate, dueDate } = req.body;
   try {
     const udharId = id || crypto.randomUUID();
     const numAmt = Number(amount || 0);
     const balanceDelta = type === 'payment' ? -numAmt : numAmt;
 
+    const cleanTxDate = transactionDate && /^\d{4}-\d{2}-\d{2}$/.test(String(transactionDate).trim())
+      ? String(transactionDate).trim()
+      : new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const cleanDueDate = dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(dueDate).trim())
+      ? String(dueDate).trim()
+      : null;
+    const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const createdAtIso = cleanTxDate === todayIst
+      ? new Date().toISOString()
+      : `${cleanTxDate}T12:00:00.000Z`;
+
     await pool.withTransaction(async (db, session) => {
-      if (type !== 'payment' && customerId) {
+      let prevBal = 0;
+      if (customerId) {
         const custDoc = await db.collection('customers').findOne(
           { id: customerId, shopId: req.user.shopId },
           { projection: { _id: 0, balance: 1, creditLimit: 1, name: 1 }, session }
         );
         if (custDoc) {
-          const cLimit = Number(custDoc.creditLimit || 0);
-          const cBal = Number(custDoc.balance || 0);
-          if (cLimit > 0 && (cBal + numAmt) > cLimit) {
-            const left = Math.max(0, cLimit - cBal);
-            const limitErr = new Error(
-              left <= 0
-                ? `Credit limit of ₹${cLimit} ended for ${custDoc.name || 'customer'}. Collect payment first.`
-                : `Credit limit exceeded for ${custDoc.name || 'customer'}. Limit: ₹${cLimit}, Remaining allowed: ₹${left.toFixed(0)}.`
-            );
-            limitErr.statusCode = 400;
-            throw limitErr;
+          prevBal = Number(custDoc.balance || 0);
+          if (type !== 'payment') {
+            const cLimit = Number(custDoc.creditLimit || 0);
+            if (cLimit > 0 && (prevBal + numAmt) > cLimit) {
+              const left = Math.max(0, cLimit - prevBal);
+              const limitErr = new Error(
+                left <= 0
+                  ? `Credit limit of ₹${cLimit} ended for ${custDoc.name || 'customer'}. Collect payment first.`
+                  : `Credit limit exceeded for ${custDoc.name || 'customer'}. Limit: ₹${cLimit}, Remaining allowed: ₹${left.toFixed(0)}.`
+              );
+              limitErr.statusCode = 400;
+              throw limitErr;
+            }
           }
         }
       }
@@ -1500,23 +1523,109 @@ router.post('/udhar', async (req, res) => {
           amount: numAmt,
           type,
           notes: notes || '',
-          createdAt: new Date().toISOString()
+          transactionDate: cleanTxDate,
+          dueDate: type !== 'payment' ? cleanDueDate : null,
+          createdAt: createdAtIso
         },
         { session }
       );
 
+      const newBal = prevBal + balanceDelta;
+      const customerSet = {};
+      if (type !== 'payment') {
+        customerSet.lastUdharDate = cleanTxDate;
+        if (cleanDueDate) customerSet.nextDueDate = cleanDueDate;
+      } else {
+        customerSet.lastPaymentDate = cleanTxDate;
+        if (newBal <= 0) {
+          customerSet.nextDueDate = null;
+        } else if (cleanDueDate) {
+          customerSet.nextDueDate = cleanDueDate;
+        }
+      }
+
       await db.collection('customers').updateOne(
         { id: customerId, shopId: req.user.shopId },
-        { $inc: { balance: balanceDelta } },
+        {
+          $inc: { balance: balanceDelta },
+          ...(Object.keys(customerSet).length > 0 ? { $set: customerSet } : {})
+        },
         { session }
       );
     });
 
-    res.json({ success: true, id: udharId });
+    res.json({ success: true, id: udharId, transactionDate: cleanTxDate, dueDate: cleanDueDate });
   } catch (err) {
     if (err?.statusCode === 400) {
       return res.status(400).json({ error: err.message });
     }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Log customer udhar follow-up (call / whatsapp / visit / note) + optional promised payment date
+router.post('/customers/:id/followup', async (req, res) => {
+  try {
+    const db = await pool.getDb();
+    const customerId = req.params.id;
+    const customer = await db.collection('customers').findOne({
+      id: customerId,
+      shopId: req.user.shopId,
+      isDeleted: { $ne: 1 }
+    });
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found.' });
+    }
+
+    const allowedChannels = ['call', 'whatsapp', 'visit', 'other'];
+    const channel = allowedChannels.includes(req.body?.channel) ? req.body.channel : 'call';
+    const note = String(req.body?.note || '').trim().slice(0, 400);
+    const promisedRaw = String(req.body?.promisedDate || '').trim();
+    const promisedDate = /^\d{4}-\d{2}-\d{2}$/.test(promisedRaw) ? promisedRaw : null;
+
+    if (!note && !promisedDate) {
+      return res.status(400).json({ error: 'Please add a follow-up note or promised payment date.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const byName = req.user.displayName || req.user.email || (req.user.role === 'admin' ? 'Admin' : 'Staff');
+    const entry = {
+      id: crypto.randomUUID(),
+      channel,
+      note: note || (promisedDate ? `Promised to pay on ${promisedDate}` : 'Follow-up recorded'),
+      promisedDate,
+      byName,
+      createdAt: nowIso
+    };
+
+    const setFields = {
+      lastFollowUpAt: nowIso,
+      lastFollowUpNote: entry.note,
+      lastFollowUpChannel: channel
+    };
+    if (promisedDate) {
+      setFields.nextDueDate = promisedDate;
+    }
+
+    await db.collection('customers').updateOne(
+      { id: customerId, shopId: req.user.shopId },
+      {
+        $set: setFields,
+        $push: {
+          followUps: {
+            $each: [entry],
+            $position: 0,
+            $slice: 100
+          }
+        }
+      }
+    );
+
+    const updated = pool.stripMongoId(
+      await db.collection('customers').findOne({ id: customerId, shopId: req.user.shopId })
+    );
+    res.json({ success: true, followUp: entry, customer: updated });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
@@ -1534,6 +1643,9 @@ router.get('/shops', async (req, res) => {
     if (req.user.role !== 'admin' && shop.attendanceConfig) {
       const { qrToken: _hiddenQr, ...safeCfg } = shop.attendanceConfig;
       shop.attendanceConfig = safeCfg;
+    }
+    if (shop.googleDriveBackup) {
+      shop.googleDriveBackup = getSafeDriveConfigResponse(shop);
     }
     res.json(shop);
   } catch (err) {
@@ -2038,6 +2150,31 @@ async function createStaffAdminNotification(db, { shopId, title, message, type, 
       isRead: 0,
       createdAt: new Date().toISOString()
     });
+
+    // Optional non-blocking WhatsApp alert to Shop Owner when WhatsApp bot is linked
+    if (type === 'staff_early_checkin' || type === 'staff_missed_checkout') {
+      try {
+        const whatsappBot = require('../whatsapp');
+        const waStatus = typeof whatsappBot?.getStatus === 'function' ? whatsappBot.getStatus(shopId) : null;
+        if (waStatus?.status === 'CONNECTED' && typeof whatsappBot?.sendMessage === 'function') {
+          const shop = await db.collection('shops').findOne(
+            { shopId },
+            { projection: { _id: 0, name: 1, phone: 1, settings: 1 } }
+          );
+          const settings = parseJsonSafe(shop?.settings, {});
+          const ownerPhone = settings?.whatsappSummaryPhone || shop?.phone || '';
+          if (ownerPhone && String(ownerPhone).replace(/\D/g, '').length >= 10) {
+            const waText = `🔔 *${shop?.name || 'MartGPT'} — Staff Alert*\n\n*${title}*\n${message}`;
+            whatsappBot.sendMessage(ownerPhone, waText, shopId).catch((waErr) => {
+              console.warn('Staff WhatsApp alert skipped:', waErr?.message || waErr);
+            });
+          }
+        }
+      } catch (waErr) {
+        console.warn('Staff WhatsApp alert init skipped:', waErr?.message || waErr);
+      }
+    }
+
     return true;
   } catch (err) {
     console.warn('Staff admin notification warning:', err.message);
@@ -2516,10 +2653,20 @@ router.get('/staff-attendance/config', async (req, res) => {
     }
 
     // Security: Non-admin staff must NEVER receive the QR token or QR payload via API
-    const staffDoc = await db.collection('staff').findOne({
-      shopId: req.user.shopId,
-      uid: req.user.uid
-    });
+    const userDoc = await db.collection('users').findOne(
+      { uid: req.user.uid, shopId: req.user.shopId },
+      { projection: { _id: 0, staffId: 1 } }
+    );
+    let staffDoc = null;
+    if (userDoc?.staffId) {
+      staffDoc = await db.collection('staff').findOne({ id: userDoc.staffId, shopId: req.user.shopId });
+    }
+    if (!staffDoc) {
+      staffDoc = await db.collection('staff').findOne({
+        shopId: req.user.shopId,
+        uid: req.user.uid
+      });
+    }
     return res.json({
       ...basePayload,
       myShiftStart: normalizeShiftTime(staffDoc?.shiftStart, DEFAULT_SHIFT_START),
@@ -2653,6 +2800,11 @@ router.get('/staff-attendance', async (req, res) => {
 });
 
 router.post('/staff-attendance', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({
+      error: 'Only Shop Admin can mark attendance manually. Staff must use QR + Live 50m GPS Attendance.'
+    });
+  }
   try {
     const db = await pool.getDb();
     const { records } = req.body;
@@ -3003,8 +3155,27 @@ router.get('/staff-salary-payments', async (req, res) => {
     const db = await pool.getDb();
     const { staffId, monthYear } = req.query;
     const filter = { shopId: req.user.shopId };
-    if (staffId) filter.staffId = String(staffId);
     if (monthYear) filter.monthYear = String(monthYear);
+
+    if (req.user.role !== 'admin') {
+      const userDoc = await db.collection('users').findOne(
+        { uid: req.user.uid, shopId: req.user.shopId },
+        { projection: { _id: 0, staffId: 1 } }
+      );
+      let myStaffDoc = null;
+      if (userDoc?.staffId) {
+        myStaffDoc = await db.collection('staff').findOne({ id: userDoc.staffId, shopId: req.user.shopId });
+      }
+      if (!myStaffDoc) {
+        myStaffDoc = await db.collection('staff').findOne({ uid: req.user.uid, shopId: req.user.shopId });
+      }
+      if (!myStaffDoc) {
+        return res.json([]);
+      }
+      filter.staffId = myStaffDoc.id;
+    } else if (staffId) {
+      filter.staffId = String(staffId);
+    }
 
     const rows = pool.stripMongoIds(
       await db.collection('staff_salary_payments').find(filter).sort({ paymentDate: -1, createdAt: -1 }).toArray()
@@ -3016,6 +3187,9 @@ router.get('/staff-salary-payments', async (req, res) => {
 });
 
 router.post('/staff-salary-payments', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only Shop Admin can record salary or advance payments.' });
+  }
   try {
     const db = await pool.getDb();
     const { staffId, amount, type, monthYear, paymentDate, paymentMethod, notes } = req.body;
@@ -3062,6 +3236,9 @@ router.post('/staff-salary-payments', async (req, res) => {
 });
 
 router.delete('/staff-salary-payments/:id', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only Shop Admin can delete salary or advance records.' });
+  }
   try {
     const db = await pool.getDb();
     await db.collection('staff_salary_payments').deleteOne({ id: req.params.id, shopId: req.user.shopId });
@@ -3685,76 +3862,106 @@ router.post('/recycle-bin/empty', async (req, res) => {
 router.get('/shop/backup', async (req, res) => {
   try {
     const db = await pool.getDb();
-    const shopId = req.user.shopId;
-    const filter = { shopId };
-
-    const [
-      shopDoc,
-      products,
-      customers,
-      transactions,
-      udhar,
-      purchases,
-      suppliers,
-      expenses,
-      salesReturns,
-      staffMembers,
-      damagedGoods,
-      stockMovements,
-      cashClosings
-    ] = await Promise.all([
-      db.collection('shops').findOne({ shopId }, { projection: { _id: 0 } }),
-      db.collection('products').find({ shopId, isDeleted: { $ne: 1 } }, { projection: { _id: 0 } }).toArray(),
-      db.collection('customers').find({ shopId, isDeleted: { $ne: 1 } }, { projection: { _id: 0 } }).toArray(),
-      db.collection('transactions').find({ shopId, isDeleted: { $ne: 1 } }, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray(),
-      db.collection('udhar_transactions').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('purchases').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('suppliers').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('expenses').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('sales_returns').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('staff').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('damaged_goods').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('stock_movements').find(filter, { projection: { _id: 0 } }).toArray(),
-      db.collection('cash_counter_closings').find(filter, { projection: { _id: 0 } }).toArray()
-    ]);
-
-    res.json({
-      version: '2.0',
-      exportedAt: new Date().toISOString(),
-      shopId,
-      shopInfo: shopDoc || null,
-      counts: {
-        products: products.length,
-        customers: customers.length,
-        transactions: transactions.length,
-        udhar: udhar.length,
-        purchases: purchases.length,
-        suppliers: suppliers.length,
-        expenses: expenses.length,
-        salesReturns: salesReturns.length,
-        staffMembers: staffMembers.length,
-        damagedGoods: damagedGoods.length,
-        stockMovements: stockMovements.length,
-        cashClosings: cashClosings.length
-      },
-      data: {
-        products,
-        customers,
-        transactions,
-        udhar,
-        purchases,
-        suppliers,
-        expenses,
-        salesReturns,
-        staffMembers,
-        damagedGoods,
-        stockMovements,
-        cashClosings
-      }
-    });
+    const payload = await buildShopBackupPayload(db, req.user.shopId);
+    res.json(payload);
   } catch (err) {
     console.error('Shop Backup Error:', err);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ── DAILY AUTOMATIC GOOGLE DRIVE BACKUP (ADMIN ONLY) ─────────────────────────
+router.get('/shop/backup/gdrive/config', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only Shop Admin can view Google Drive backup settings.' });
+  }
+  try {
+    const db = await pool.getDb();
+    const shop = await db.collection('shops').findOne({ shopId: req.user.shopId });
+    if (!shop) return res.status(404).json({ error: 'Shop not found' });
+    res.json(getSafeDriveConfigResponse(shop));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/shop/backup/gdrive/config', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only Shop Admin can configure Google Drive backup.' });
+  }
+  try {
+    const db = await pool.getDb();
+    const shop = await db.collection('shops').findOne({ shopId: req.user.shopId });
+    if (!shop) return res.status(404).json({ error: 'Shop not found' });
+
+    const { enabled, mode, time, folderName, folderId, webhookUrl, webhookSecret, serviceAccountJson } = req.body;
+    const prev = shop.googleDriveBackup || {};
+    const cleanMode = mode === 'service_account' ? 'service_account' : 'apps_script';
+    const cleanUrl = webhookUrl !== undefined ? String(webhookUrl || '').trim() : (prev.webhookUrl || '');
+
+    if (Boolean(enabled) && cleanMode === 'apps_script' && (!cleanUrl || !cleanUrl.startsWith('https://'))) {
+      return res.status(400).json({
+        error: 'Please enter a valid Google Apps Script Web App URL starting with https:// before enabling daily backup.'
+      });
+    }
+
+    let cleanSaJson = prev.serviceAccountJson || null;
+    if (serviceAccountJson !== undefined && String(serviceAccountJson || '').trim() !== '') {
+      try {
+        const parsedSa = JSON.parse(String(serviceAccountJson).trim());
+        if (!parsedSa?.client_email || !parsedSa?.private_key) {
+          return res.status(400).json({ error: 'Service Account JSON must contain client_email and private_key.' });
+        }
+        cleanSaJson = JSON.stringify(parsedSa);
+      } catch {
+        return res.status(400).json({ error: 'Invalid Service Account JSON format.' });
+      }
+    }
+
+    if (Boolean(enabled) && cleanMode === 'service_account' && !cleanSaJson && !process.env.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON) {
+      return res.status(400).json({
+        error: 'Please paste your Google Service Account JSON (or configure GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON on Render).'
+      });
+    }
+
+    const nextCfg = {
+      ...prev,
+      enabled: Boolean(enabled),
+      mode: cleanMode,
+      time: normalizeTimeHHMM(time, DEFAULT_BACKUP_TIME),
+      folderName: String(folderName || prev.folderName || DEFAULT_FOLDER_NAME).trim().slice(0, 80) || DEFAULT_FOLDER_NAME,
+      folderId: folderId !== undefined ? String(folderId || '').trim() : (prev.folderId || ''),
+      webhookUrl: cleanUrl,
+      webhookSecret:
+        webhookSecret !== undefined && String(webhookSecret).trim() !== ''
+          ? String(webhookSecret).trim()
+          : (prev.webhookSecret || ''),
+      serviceAccountJson: cleanSaJson,
+      updatedAt: new Date().toISOString()
+    };
+
+    await db.collection('shops').updateOne(
+      { shopId: req.user.shopId },
+      { $set: { googleDriveBackup: nextCfg } }
+    );
+
+    res.json({ success: true, config: getSafeDriveConfigResponse({ googleDriveBackup: nextCfg }) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/shop/backup/gdrive/run', async (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only Shop Admin can trigger Google Drive backups.' });
+  }
+  try {
+    const db = await pool.getDb();
+    const result = await runDriveBackupForShop(db, req.user.shopId, { trigger: 'manual' });
+    const shop = await db.collection('shops').findOne({ shopId: req.user.shopId });
+    res.json({ ...result, config: getSafeDriveConfigResponse(shop) });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Google Drive backup failed.' });
   }
 });
 
@@ -3903,4 +4110,5 @@ router.get('/audit-logs', async (req, res) => {
 });
 
 router.checkMissedStaffCheckouts = checkMissedStaffCheckouts;
+router.checkAndRunDailyDriveBackups = checkAndRunDailyDriveBackups;
 module.exports = router;

@@ -185,7 +185,7 @@ ${lowStockAlert}
 router.use(requireAuth);
 
 router.get('/status', async (req, res) => {
-  const shopId = req.query?.shopId || req.headers['x-shop-id'] || req.user?.shopId || 'default';
+  const shopId = req.user.shopId;
   const isServerless = Boolean(process.env.VERCEL);
 
   try {
@@ -209,13 +209,13 @@ router.post('/start', (req, res) => {
       error: 'WhatsApp bot cannot run on serverless Vercel hosting. Please run the backend server.'
     });
   }
-  const shopId = req.body?.shopId || req.query?.shopId || req.headers['x-shop-id'] || req.user?.shopId || 'default';
+  const shopId = req.user.shopId;
   whatsappBot.initializeWhatsApp(shopId);
   res.json({ success: true, message: `WhatsApp initialization started for shop ${shopId}` });
 });
 
 router.post('/logout', async (req, res) => {
-  const shopId = req.body?.shopId || req.query?.shopId || req.headers['x-shop-id'] || req.user?.shopId || 'default';
+  const shopId = req.user.shopId;
   await whatsappBot.logout(shopId);
   res.json({ success: true, message: `WhatsApp logged out for shop ${shopId}` });
 });
